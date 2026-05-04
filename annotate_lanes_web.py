@@ -252,6 +252,21 @@ HTML_TEMPLATE = """
 
         <div class="sidebar">
             <div class="info-box">
+                <h3>Jump to Frame</h3>
+                <div style="display:flex; gap:8px; margin-bottom:8px;">
+                    <input id="jumpInput" type="number" min="1" placeholder="Frame #"
+                        style="flex:1; padding:8px; background:#444; border:1px solid #666;
+                               border-radius:4px; color:#fff; font-size:14px;"
+                        onkeydown="if(event.key==='Enter') jumpToFrame()">
+                    <button onclick="jumpToFrame()"
+                        style="padding:8px 14px; background:#4CAF50; border:none;
+                               border-radius:4px; color:white; font-weight:bold; cursor:pointer;">
+                        Go
+                    </button>
+                </div>
+            </div>
+
+            <div class="info-box">
                 <h3>Progress</h3>
                 <div class="info-item">
                     <span class="info-label">Image:</span>
@@ -719,6 +734,13 @@ HTML_TEMPLATE = """
                 redraw();
             }
         }
+
+        function jumpToFrame() {
+            const val = parseInt(document.getElementById('jumpInput').value);
+            if (isNaN(val) || val < 1) return;
+            socket.emit('jump_to_frame', {index: val - 1});
+            document.getElementById('jumpInput').value = '';
+        }
     </script>
 </body>
 </html>
@@ -730,7 +752,7 @@ class WebAnnotator:
 
     def __init__(self, image_dir='training_data/images',
                  annotation_dir='training_data/annotations',
-                 port=5001):
+                 port=5001, start_frame=None):
         self.image_dir = Path(image_dir)
         self.annotation_dir = Path(annotation_dir)
         self.annotation_dir.mkdir(parents=True, exist_ok=True)
@@ -743,9 +765,13 @@ class WebAnnotator:
 
         print(f"Found {len(self.images)} images")
 
-        # Find first unannotated image
+        # Start position
         self.current_idx = 0
-        self.load_progress()
+        if start_frame is not None:
+            self.current_idx = max(0, min(start_frame - 1, len(self.images) - 1))
+            print(f"Starting from frame {self.current_idx + 1}: {self.images[self.current_idx].name}")
+        else:
+            self.load_progress()
 
         # Flask app
         self.app = Flask(__name__)
@@ -886,6 +912,16 @@ class WebAnnotator:
                 if data:
                     self.socketio.emit('image_data', data)
 
+        @self.socketio.on('jump_to_frame')
+        def handle_jump(data):
+            idx = int(data.get('index', 0))
+            idx = max(0, min(idx, len(self.images) - 1))
+            self.current_idx = idx
+            print(f"Jumped to frame {idx + 1}: {self.images[idx].name}")
+            img_data = self.get_image_data()
+            if img_data:
+                self.socketio.emit('image_data', img_data)
+
     def run(self):
         """Start web server"""
         import socket
@@ -918,10 +954,13 @@ if __name__ == '__main__':
     parser.add_argument('--images', default='./images')
     parser.add_argument('--ann',    default='./annotations')
     parser.add_argument('--port',   type=int, default=5001)
+    parser.add_argument('--start',  type=int, default=None,
+                        help='시작할 프레임 번호 (1부터 시작)')
     a = parser.parse_args()
     annotator = WebAnnotator(
         image_dir=a.images,
         annotation_dir=a.ann,
-        port=a.port
+        port=a.port,
+        start_frame=a.start
     )
     annotator.run()
