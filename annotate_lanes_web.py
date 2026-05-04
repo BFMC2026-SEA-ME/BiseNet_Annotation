@@ -100,6 +100,27 @@ HTML_TEMPLATE = """
         .btn-danger:hover {
             background-color: #da190b;
         }
+        .btn-class {
+            padding: 10px 20px;
+            border: 2px solid #555;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: bold;
+            background-color: #333;
+            color: #aaa;
+            transition: all 0.2s;
+        }
+        .btn-class.active-lane {
+            background-color: #2d6a2d;
+            border-color: #4CAF50;
+            color: #4CAF50;
+        }
+        .btn-class.active-stop {
+            background-color: #6a2d2d;
+            border-color: #f44336;
+            color: #f44336;
+        }
         .info-box {
             background-color: #333;
             padding: 15px;
@@ -215,6 +236,11 @@ HTML_TEMPLATE = """
             </div>
 
             <div class="controls">
+                <div style="display:flex; gap:10px; align-items:center; margin-bottom:8px; width:100%;">
+                    <span style="color:#888; font-size:14px; font-weight:bold;">Class:</span>
+                    <button id="btnClass1" class="btn-class active-lane" onclick="setClass(1)">1 - 차선 (Lane)</button>
+                    <button id="btnClass2" class="btn-class" onclick="setClass(2)">2 - 정지선 (Stop)</button>
+                </div>
                 <button class="btn-primary" onclick="finishLane()">Finish Lane (Space)</button>
                 <button class="btn-secondary" onclick="undoPoint()">Undo Point (U)</button>
                 <button class="btn-secondary" onclick="resetImage()">Reset Image (R)</button>
@@ -245,6 +271,10 @@ HTML_TEMPLATE = """
                 <div class="info-item">
                     <span class="info-label">Current Lane:</span>
                     <span class="info-value" id="currentLane">Lane 1</span>
+                </div>
+                <div class="info-item">
+                    <span class="info-label">Class:</span>
+                    <span class="info-value" id="currentClassLabel" style="color:#4CAF50;">1 - 차선</span>
                 </div>
                 <div class="info-item">
                     <span class="info-label">Points:</span>
@@ -294,6 +324,10 @@ HTML_TEMPLATE = """
                     <span>Drag lane</span>
                     <span class="key">Reorder</span>
                 </div>
+                <div class="shortcut">
+                    <span>1 / 2</span>
+                    <span class="key">Switch class</span>
+                </div>
             </div>
         </div>
     </div>
@@ -309,15 +343,24 @@ HTML_TEMPLATE = """
         let completedLanes = [];
         let imageData = null;
         let draggedLaneIdx = null;
+        let currentClass = 1;
 
-        const colors = [
-            '#FF0000', // Red
-            '#00FF00', // Green
-            '#0000FF', // Blue
-            '#FFFF00', // Yellow
-            '#FF00FF', // Magenta
-            '#00FFFF'  // Cyan
-        ];
+        const laneColors = ['#00FF00', '#44FF44', '#88FF88', '#00CC00'];
+        const stopColors = ['#FF4444', '#FF8800', '#FF6600', '#FF0000'];
+
+        function setClass(n) {
+            currentClass = n;
+            document.getElementById('btnClass1').className = 'btn-class' + (n === 1 ? ' active-lane' : '');
+            document.getElementById('btnClass2').className = 'btn-class' + (n === 2 ? ' active-stop' : '');
+            const el = document.getElementById('currentClassLabel');
+            if (n === 1) {
+                el.textContent = '1 - 차선';
+                el.style.color = '#4CAF50';
+            } else {
+                el.textContent = '2 - 정지선';
+                el.style.color = '#f44336';
+            }
+        }
 
         // Initialize
         window.onload = function() {
@@ -333,10 +376,10 @@ HTML_TEMPLATE = """
                 loadImage(data);
 
                 // Load existing annotations if available
-                if (data.existing_lanes && data.existing_lanes.length > 0) {
-                    completedLanes = data.existing_lanes;
+                if (data.existing_annotations && data.existing_annotations.length > 0) {
+                    completedLanes = data.existing_annotations;
                     currentLane = [];
-                    console.log('Loaded existing annotation with ' + completedLanes.length + ' lanes');
+                    console.log('Loaded existing annotation with ' + completedLanes.length + ' annotations');
                 } else {
                     completedLanes = [];
                     currentLane = [];
@@ -388,6 +431,9 @@ HTML_TEMPLATE = """
                 else if (e.key === 's' || e.key === 'S') {
                     skipImage();
                 }
+                // 1/2 - switch class
+                else if (e.key === '1') { setClass(1); }
+                else if (e.key === '2') { setClass(2); }
             });
 
             // Resize canvas to fit container
@@ -428,7 +474,7 @@ HTML_TEMPLATE = """
                 return;
             }
 
-            completedLanes.push([...currentLane]);
+            completedLanes.push({class: currentClass, points: [...currentLane]});
             currentLane = [];
             updateInfo();
             updateLaneList();
@@ -439,7 +485,9 @@ HTML_TEMPLATE = """
             if (currentLane.length > 0) {
                 currentLane.pop();
             } else if (completedLanes.length > 0) {
-                currentLane = completedLanes.pop();
+                const last = completedLanes.pop();
+                currentLane = last.points;
+                setClass(last.class);
                 updateLaneList();
             }
             updateInfo();
@@ -474,7 +522,7 @@ HTML_TEMPLATE = """
 
         function saveAndNext() {
             const annotation = {
-                lanes: completedLanes
+                annotations: completedLanes
             };
 
             socket.emit('save_annotation', annotation);
@@ -494,12 +542,15 @@ HTML_TEMPLATE = """
 
             // Draw completed lanes
             completedLanes.forEach((lane, idx) => {
-                ctx.strokeStyle = colors[idx % colors.length];
-                ctx.fillStyle = colors[idx % colors.length];
+                const isStop = lane.class === 2;
+                const palette = isStop ? stopColors : laneColors;
+                const color = palette[idx % palette.length];
+                ctx.strokeStyle = color;
+                ctx.fillStyle = color;
                 ctx.lineWidth = 3;
 
                 ctx.beginPath();
-                lane.forEach((point, i) => {
+                lane.points.forEach((point, i) => {
                     const x = point[0] * scaleX;
                     const y = point[1] * scaleY;
 
@@ -517,7 +568,7 @@ HTML_TEMPLATE = """
 
             // Draw current lane
             if (currentLane.length > 0) {
-                const color = colors[completedLanes.length % colors.length];
+                const color = currentClass === 2 ? '#FF6600' : '#00FF00';
                 ctx.strokeStyle = color;
                 ctx.fillStyle = color;
                 ctx.lineWidth = 3;
@@ -553,7 +604,7 @@ HTML_TEMPLATE = """
 
             // Update status
             const statusEl = document.getElementById('annotationStatus');
-            if (imageData.existing_lanes && imageData.existing_lanes.length > 0) {
+            if (imageData.existing_annotations && imageData.existing_annotations.length > 0) {
                 statusEl.textContent = 'Editing';
                 statusEl.style.color = '#FF9800'; // Orange
             } else {
@@ -581,8 +632,8 @@ HTML_TEMPLATE = """
                 div.innerHTML = `
                     <div class="lane-info">
                         <span class="drag-handle">☰</span>
-                        <span class="lane-color" style="background-color: ${colors[idx % colors.length]}"></span>
-                        Lane ${idx + 1} (${lane.length} points)
+                        <span class="lane-color" style="background-color: ${lane.class === 2 ? '#f44336' : '#4CAF50'}"></span>
+                        ${lane.class === 2 ? '[정지선]' : '[차선]'} ${idx + 1} (${lane.points.length} pts)
                     </div>
                     <div class="lane-actions">
                         <button onclick="deleteLane(${idx})" style="padding: 5px 10px; background: #f44336; border: none; border-radius: 3px; color: white; cursor: pointer;">
@@ -648,7 +699,7 @@ HTML_TEMPLATE = """
 
             if (draggedLaneIdx !== dropIdx) {
                 // Reorder the lanes array
-                const draggedLane = completedLanes[draggedLaneIdx];
+                    const draggedLane = completedLanes[draggedLaneIdx];
                 completedLanes.splice(draggedLaneIdx, 1);
                 completedLanes.splice(dropIdx, 0, draggedLane);
 
@@ -736,14 +787,18 @@ class WebAnnotator:
 
         # Check for existing annotation
         annotation_path = self.annotation_dir / f"{img_path.stem}.json"
-        existing_lanes = []
+        existing_annotations = []
 
         if annotation_path.exists():
             try:
                 with open(annotation_path, 'r') as f:
                     ann = json.load(f)
-                    existing_lanes = ann.get('lanes', [])
-                    print(f"Loaded existing annotation: {annotation_path.name} ({len(existing_lanes)} lanes)")
+                    if 'annotations' in ann:
+                        existing_annotations = ann['annotations']
+                    elif 'lanes' in ann:
+                        # backward compat: old format → treat all as class 1
+                        existing_annotations = [{'class': 1, 'points': pts} for pts in ann['lanes']]
+                    print(f"Loaded existing annotation: {annotation_path.name} ({len(existing_annotations)} items)")
             except Exception as e:
                 print(f"Error loading annotation: {e}")
 
@@ -754,10 +809,10 @@ class WebAnnotator:
             'height': img.shape[0],
             'current': self.current_idx + 1,
             'total': len(self.images),
-            'existing_lanes': existing_lanes
+            'existing_annotations': existing_annotations
         }
 
-    def save_annotation(self, lanes):
+    def save_annotation(self, annotations):
         """Save annotation to JSON"""
         img_path = self.images[self.current_idx]
         img = cv2.imread(str(img_path))
@@ -766,14 +821,16 @@ class WebAnnotator:
             'image': img_path.name,
             'width': img.shape[1],
             'height': img.shape[0],
-            'lanes': lanes
+            'annotations': annotations
         }
 
         output_path = self.annotation_dir / f"{img_path.stem}.json"
         with open(output_path, 'w') as f:
             json.dump(annotation, f, indent=2)
 
-        print(f"✓ Saved {output_path.name} ({len(lanes)} lanes)")
+        n_lanes = sum(1 for a in annotations if a.get('class', 1) == 1)
+        n_stops = sum(1 for a in annotations if a.get('class', 1) == 2)
+        print(f"✓ Saved {output_path.name} (차선:{n_lanes} 정지선:{n_stops})")
 
     def setup_routes(self):
         """Setup Flask routes"""
@@ -794,9 +851,9 @@ class WebAnnotator:
 
         @self.socketio.on('save_annotation')
         def handle_save(data):
-            lanes = data.get('lanes', [])
-            if lanes:
-                self.save_annotation(lanes)
+            annotations = data.get('annotations', [])
+            if annotations:
+                self.save_annotation(annotations)
             self.socketio.emit('annotation_saved', {})
 
         @self.socketio.on('next_image')

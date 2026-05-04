@@ -35,15 +35,22 @@ def json_to_mask(img_path: Path, ann_path: Path, out_img_dir: Path, out_mask_dir
     with open(ann_path, 'r') as f:
         ann = json.load(f)
 
-    lanes = ann.get('lanes', [])
-    mask  = np.zeros((h, w), dtype=np.uint8)
+    # 새 포맷: annotations (class 포함) / 구 포맷: lanes (class=1 처리)
+    if 'annotations' in ann:
+        items = ann['annotations']
+    else:
+        items = [{'class': 1, 'points': pts} for pts in ann.get('lanes', [])]
 
-    for lane in lanes:
-        if len(lane) < 2:
+    mask = np.zeros((h, w), dtype=np.uint8)
+
+    for item in items:
+        cls      = item.get('class', 1)
+        pts_list = item.get('points', [])
+        if len(pts_list) < 2:
             continue
-        pts = np.array(lane, dtype=np.int32)
+        pts = np.array(pts_list, dtype=np.int32)
         cv2.polylines(mask, [pts], isClosed=False,
-                      color=1, thickness=LANE_THICKNESS)
+                      color=cls, thickness=LANE_THICKNESS)
 
     # 이미지와 마스크를 출력 디렉토리에 저장 (같은 stem, 다른 확장자)
     cv2.imwrite(str(out_img_dir  / f'{img_path.stem}.jpg'),  img)
