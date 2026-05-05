@@ -1,1 +1,11 @@
 images/
+annotations/
+output_2class/
+output_3class/
+finetune_output/
+train_output/
+diagnostics/
+__pycache__/
+*.pyc
+*.pth
+*.onnx
