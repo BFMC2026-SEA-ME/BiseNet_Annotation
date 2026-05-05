@@ -253,6 +253,17 @@ def train(args):
 
     best_miou   = 0.0
     best_path   = ckpt_dir / 'best.pth'
+    start_epoch = 0
+
+    # ── 재개 ──
+    if args.resume:
+        ckpt_r = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt_r['model_state_dict'])
+        optimizer.load_state_dict(ckpt_r['optimizer_state_dict'])
+        scheduler.load_state_dict(ckpt_r['scheduler_state_dict'])
+        start_epoch = ckpt_r['epoch'] + 1
+        best_miou   = ckpt_r.get('best_miou', 0.0)
+        print(f'학습 재개: epoch {start_epoch}  best_mIoU={best_miou:.4f}')
 
     print(f'\n학습 시작: {args.epochs} epochs, batch={args.batch_size}, lr={args.lr}')
 
@@ -260,7 +271,7 @@ def train(args):
     train_start = time.time()
     epoch_times = []
 
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch, args.epochs):
         epoch_start = time.time()
 
         # ── train ──
@@ -335,7 +346,9 @@ def train(args):
             best_miou = miou
             torch.save({
                 'epoch': epoch,
-                'model_state_dict': model.state_dict(),
+                'model_state_dict':     model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'scheduler_state_dict': scheduler.state_dict(),
                 'best_miou': best_miou,
                 'args': vars(args),
             }, best_path)
@@ -344,7 +357,13 @@ def train(args):
         # 주기적 체크포인트
         if (epoch + 1) % args.save_interval == 0:
             ep_path = ckpt_dir / f'epoch_{epoch+1:03d}.pth'
-            torch.save({'epoch': epoch, 'model_state_dict': model.state_dict()}, ep_path)
+            torch.save({
+                'epoch': epoch,
+                'model_state_dict':     model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'scheduler_state_dict': scheduler.state_dict(),
+                'best_miou': best_miou,
+            }, ep_path)
 
     total_time = fmt_time(time.time() - train_start)
     print(f'\n학습 완료!  총 소요 시간: {total_time}')
@@ -394,6 +413,8 @@ def main():
     parser.add_argument('--image_size',    type=int, nargs=2, default=[512, 1024],
                         help='(H W), 32의 배수')
     parser.add_argument('--save_interval', type=int,   default=10)
+    parser.add_argument('--resume',        default=None,
+                        help='체크포인트 경로 (이어서 학습할 때 사용)')
     args = parser.parse_args()
 
     train(args)

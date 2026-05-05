@@ -213,6 +213,7 @@ python3 train.py \
 | `--batch_size` | `8` | 배치 크기 |
 | `--epochs` | `120` | 학습 epoch 수 |
 | `--class_weights` | `1.0 12.0` | 클래스 가중치 (배경 / 차선) |
+| `--resume` | `None` | 이어서 학습할 체크포인트 경로 (`epoch_010.pth` 등) |
 
 ### 학습 결과 파일
 
