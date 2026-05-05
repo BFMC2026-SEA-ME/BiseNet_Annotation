@@ -237,7 +237,7 @@ class SegmentHead(nn.Module):
 
     def forward(self, x):
         x = self.conv(x)
-        x = self.conv_out[1](x)
+        x = self.conv_out(x)
         return x
 
 
