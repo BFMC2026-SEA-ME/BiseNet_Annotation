@@ -64,9 +64,11 @@ class EvalDataset(Dataset):
 def run(args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    model = BiSeNetV2(n_classes=args.n_classes, aux_mode='eval')
+    # train 모드로 로드 (aux 헤드 포함) 후 eval 모드로 전환
+    model = BiSeNetV2(n_classes=args.n_classes, aux_mode='train')
     ckpt  = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    model.load_state_dict(ckpt.get('model_state_dict', ckpt))
+    model.load_state_dict(ckpt.get('model_state_dict', ckpt), strict=False)
+    model.aux_mode = 'eval'
     model.to(device).eval()
     print(f'체크포인트 로드: {args.checkpoint}  (epoch {ckpt.get("epoch", "?")})')
 

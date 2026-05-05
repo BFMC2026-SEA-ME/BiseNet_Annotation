@@ -322,7 +322,4 @@ python3 inference.py \
 
 ---
 
-## 제출
-
-어노테이션이 완료된 `annotations/` 폴더를 제출하세요.  
-`output_2class/`, `finetune_output/`, `diagnostics/` 폴더는 제출하지 않아도 됩니다.
+python3 finetune.py --base_model ./finetune_output/checkpoints/best.pth --train_dir ./dataset/train --val_dir ./dataset/val --n_classes 3 --class_weights 1.0 12.0 12.0 --epochs 120 --lr 5e-3
