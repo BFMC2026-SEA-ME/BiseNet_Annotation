@@ -32,21 +32,27 @@ from model.bisenetv2 import BiSeNetV2
 
 # ── 데이터셋 ──────────────────────────────────────────────────────────────────
 class LaneDataset(Dataset):
-    def __init__(self, root: Path, image_size: tuple, augment: bool = False):
-        self.img_dir  = root / 'images'
-        self.mask_dir = root / 'masks'
-        self.size     = image_size  # (H, W)
-        self.augment  = augment
+    def __init__(self, roots, image_size: tuple, augment: bool = False):
+        # roots: str | Path | list[str | Path]
+        if isinstance(roots, (str, Path)):
+            roots = [roots]
+        self.size    = image_size
+        self.augment = augment
 
         self.samples = []
-        for mask_path in sorted(self.mask_dir.glob('*.png')):
-            img_path = self.img_dir / f'{mask_path.stem}.jpg'
-            if not img_path.exists():
-                img_path = self.img_dir / f'{mask_path.stem}.png'
-            if img_path.exists():
-                self.samples.append((img_path, mask_path))
+        for root in roots:
+            root     = Path(root)
+            img_dir  = root / 'images'
+            mask_dir = root / 'masks'
+            for mask_path in sorted(mask_dir.glob('*.png')):
+                img_path = img_dir / f'{mask_path.stem}.jpg'
+                if not img_path.exists():
+                    img_path = img_dir / f'{mask_path.stem}.png'
+                if img_path.exists():
+                    self.samples.append((img_path, mask_path))
 
-        print(f'  {"train" if augment else "val"}: {len(self.samples)}개')
+        label = 'train' if augment else 'val'
+        print(f'  {label}: {len(self.samples)}개  (디렉토리 {len(roots)}개)')
 
     def __len__(self):
         return len(self.samples)
@@ -207,8 +213,8 @@ def train(args):
 
     # ── 데이터 ──
     h, w      = args.image_size
-    train_ds  = LaneDataset(Path(args.train_dir), (h, w), augment=True)
-    val_ds    = LaneDataset(Path(args.val_dir),   (h, w), augment=False) if args.val_dir else None
+    train_ds  = LaneDataset(args.train_dir, (h, w), augment=True)
+    val_ds    = LaneDataset(args.val_dir,   (h, w), augment=False) if args.val_dir else None
 
     train_loader = DataLoader(train_ds, batch_size=args.batch_size,
                               shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
@@ -398,8 +404,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--base_model',    default='./bisenet-0204.pth',
                         help='파인튜닝 시작 가중치')
-    parser.add_argument('--train_dir',     default='./output_2class/train')
-    parser.add_argument('--val_dir',       default='./output_2class/val')
+    parser.add_argument('--train_dir',     nargs='+', default=['./output_2class/train'],
+                        help='학습 디렉토리 (여러 개 가능)')
+    parser.add_argument('--val_dir',       nargs='+', default=None,
+                        help='검증 디렉토리 (여러 개 가능, 생략 가능)')
     parser.add_argument('--output',        default='./finetune_output')
     parser.add_argument('--n_classes',     type=int,   default=2)
     parser.add_argument('--epochs',        type=int,   default=120)
