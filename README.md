@@ -198,7 +198,7 @@ python3 train.py \
 |---|---|---|
 | 초기 가중치 | bisenet-0204.pth (backbone만) | 랜덤 초기화 |
 | 권장 epochs | 120 | 300 |
-| 결과 파일 | finetuned.pth | trained.pth |
+| 결과 파일 | best.pth | best.pth |
 | 출력 폴더 | finetune_output/ | train_output/ |
 
 ---
@@ -219,9 +219,8 @@ python3 train.py \
 ```
 finetune_output/
 ├── checkpoints/
-│   ├── best.pth          ← val mIoU 기준 최고 모델
+│   ├── best.pth          ← val mIoU 기준 최고 모델 (이걸 사용)
 │   └── epoch_010.pth     ← 주기적 체크포인트
-├── finetuned.pth         ← 최종 모델 (마지막 epoch)
 └── best.onnx             ← ONNX 변환 결과
 ```
 

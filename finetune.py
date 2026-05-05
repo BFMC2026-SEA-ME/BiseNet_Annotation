@@ -346,12 +346,8 @@ def train(args):
             ep_path = ckpt_dir / f'epoch_{epoch+1:03d}.pth'
             torch.save({'epoch': epoch, 'model_state_dict': model.state_dict()}, ep_path)
 
-    # 최종 저장
     total_time = fmt_time(time.time() - train_start)
-    final_path = out_dir / 'finetuned.pth'
-    torch.save({'epoch': args.epochs, 'model_state_dict': model.state_dict()}, final_path)
     print(f'\n학습 완료!  총 소요 시간: {total_time}')
-    print(f'  최종 모델: {final_path}')
     print(f'  best 모델: {best_path}  (mIoU={best_miou:.4f})')
 
     # ONNX 변환 (best.pth 기준)
