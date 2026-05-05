@@ -9,8 +9,9 @@ BiSeNet 학습을 위한 차선/정지선 어노테이션, 마스크 생성, 파
 ```
 BiseNet_Annotation/
 ├── annotate_lanes_web.py   # STEP 1: 어노테이션 툴
-├── json_to_mask.py         # STEP 2: 마스크 변환 툴 (우리 어노테이션)
-├── coco_to_mask.py         # STEP 2b: Roboflow COCO → 마스크 변환
+├── prepare_dataset.py      # STEP 2: 전체 데이터셋 준비 (권장 - 우리 데이터 + BFMC 통합)
+├── json_to_mask.py         # STEP 2a: 마스크 변환 툴 (우리 어노테이션만)
+├── coco_to_mask.py         # STEP 2b: Roboflow COCO → 마스크 변환 (BFMC만)
 ├── finetune.py             # STEP 3a: 파인튜닝 (사전학습 가중치 사용)
 ├── train.py                # STEP 3b: scratch 학습 (우리 데이터만 사용)
 ├── diagnose.py             # STEP 4: 학습 후 평가 툴
@@ -20,8 +21,7 @@ BiseNet_Annotation/
 ├── images/                 ← 받은 이미지 여기에 넣기
 ├── annotations/            ← 어노테이션 결과 저장됨 (이 폴더를 제출)
 ├── train_bfmc/             ← Roboflow 데이터셋 (train/, valid/ 포함)
-├── output_2class/          ← 마스크 생성됨 (자동 생성)
-├── output_3class/          ← 마스크 생성됨 (자동 생성)
+├── dataset/                ← 통합 데이터셋 (자동 생성)
 ├── finetune_output/        ← 학습 결과 저장됨 (자동 생성)
 └── diagnostics/            ← 평가 결과 저장됨 (자동 생성)
 ```
@@ -82,19 +82,44 @@ python3 annotate_lanes_web.py --start 400
 
 ---
 
-## STEP 2: 마스크 생성
+## STEP 2: 데이터셋 준비
 
-### STEP 2a: 직접 어노테이션한 데이터
+### STEP 2 (권장): 통합 데이터셋 한 번에 생성
+
+우리 어노테이션 + BFMC 데이터를 `dataset/` 하나로 합칩니다.
 
 ```bash
+# 3-class (배경 / 차선 / 정지선)
+python3 prepare_dataset.py
+
 # 2-class (배경 / 차선+정지선 통합)
+python3 prepare_dataset.py --binary
+```
+
+출력:
+```
+dataset/
+├── train/
+│   ├── images/   ← 우리 train + BFMC train
+│   └── masks/
+└── val/
+    ├── images/   ← 우리 val + BFMC val
+    └── masks/
+```
+
+---
+
+### STEP 2a (개별): 직접 어노테이션한 데이터만
+
+```bash
+# 2-class
 python3 json_to_mask.py --output ./output_2class --binary
 
-# 3-class (배경 / 차선 / 정지선 구분)
+# 3-class
 python3 json_to_mask.py --output ./output_3class
 ```
 
-### STEP 2b: Roboflow(COCO) 데이터 변환
+### STEP 2b (개별): Roboflow(COCO) 데이터 변환
 
 `train_bfmc/` 폴더에 Roboflow에서 내려받은 COCO 데이터를 넣은 뒤 실행합니다.
 
