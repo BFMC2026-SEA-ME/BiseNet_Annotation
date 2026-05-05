@@ -136,9 +136,11 @@ def train(args):
 
     ckpt = torch.load(args.base_model, map_location=device, weights_only=False)
     sd   = ckpt.get('model_state_dict', ckpt.get('state_dict', ckpt))
-    missing, unexpected = model.load_state_dict(sd, strict=False)
-    if missing:
-        print(f'  missing keys: {len(missing)}개 (새 클래스 head 등)')
+    # head/aux는 n_classes 또는 아키텍처가 달라 size mismatch 발생 → backbone만 로드
+    backbone_sd = {k: v for k, v in sd.items()
+                   if not k.startswith('head') and not k.startswith('aux')}
+    missing, unexpected = model.load_state_dict(backbone_sd, strict=False)
+    print(f'  backbone 로드: {len(backbone_sd)}개 / head·aux는 새로 초기화')
     model.to(device)
     print(f'기존 가중치 로드: {args.base_model}')
 

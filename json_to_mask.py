@@ -25,7 +25,7 @@ LANE_THICKNESS = 12  # 픽셀 단위 차선 두께 (해상도에 맞게 조정)
 
 
 def json_to_mask(img_path: Path, ann_path: Path, out_img_dir: Path, out_mask_dir: Path,
-                 binary: bool = False):
+                 binary: bool = False, thickness: int = LANE_THICKNESS):
     img = cv2.imread(str(img_path))
     if img is None:
         print(f'  SKIP (이미지 읽기 실패): {img_path.name}')
@@ -54,7 +54,7 @@ def json_to_mask(img_path: Path, ann_path: Path, out_img_dir: Path, out_mask_dir
             cls = 1
         pts = np.array(pts_list, dtype=np.int32)
         cv2.polylines(mask, [pts], isClosed=False,
-                      color=cls, thickness=LANE_THICKNESS)
+                      color=cls, thickness=thickness)
 
     cv2.imwrite(str(out_img_dir  / f'{img_path.stem}.jpg'),  img)
     cv2.imwrite(str(out_mask_dir / f'{img_path.stem}.png'),  mask)
@@ -82,9 +82,6 @@ def main():
     parser.add_argument('--binary', action='store_true',
                         help='정지선(class 2)을 차선(class 1)으로 통합 → 0/1 이진 마스크')
     args = parser.parse_args()
-
-    global LANE_THICKNESS
-    LANE_THICKNESS = args.thickness
 
     img_dir = Path(args.images)
     ann_dir = Path(args.ann)
@@ -116,7 +113,7 @@ def main():
 
         print(f'\n[{split}] 마스크 생성 중...')
         for img_path, ann_path in tqdm(split_samples):
-            json_to_mask(img_path, ann_path, img_out, mask_out, binary=args.binary)
+            json_to_mask(img_path, ann_path, img_out, mask_out, binary=args.binary, thickness=args.thickness)
 
     print(f'\n완료!')
     print(f'  {out_dir / "train"}  →  학습 데이터')
