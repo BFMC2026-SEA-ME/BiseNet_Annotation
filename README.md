@@ -87,11 +87,16 @@ python3 annotate_lanes_web.py --start 400
 # 2-class 버전 (0=배경, 1=차선+정지선 통합)
 python3 json_to_mask.py --output ./output_2class --binary
 
-# 3-class 버전 (0=배경, 1=차선, 2=정지선)
+# 3-class 버전 (0=배경, 1=차선, 2=정지선 구분)
 python3 json_to_mask.py --output ./output_3class
 ```
 
 `output/train/`, `output/val/` 폴더가 자동 생성됩니다.
+
+| 모드 | 클래스 | 용도 |
+|---|---|---|
+| `--binary` | 2-class (배경 / 차선+정지선) | 단순 차선 검출 |
+| 기본 | 3-class (배경 / 차선 / 정지선) | 차선·정지선 개별 검출 |
 
 ---
 
@@ -104,40 +109,54 @@ python3 json_to_mask.py --output ./output_3class
 `bisenet-0204.pth` 파일을 이 폴더에 복사한 뒤 실행합니다.
 
 ```bash
-# 2-class 학습 (권장)
+# 2-class 파인튜닝 (배경 / 차선+정지선)
 python3 finetune.py \
-    --train_dir ./output_2class/train \
-    --val_dir   ./output_2class/val \
-    --n_classes 2 \
-    --epochs    120 \
-    --lr        5e-3
+    --train_dir    ./output_2class/train \
+    --val_dir      ./output_2class/val \
+    --n_classes    2 \
+    --epochs       120 \
+    --lr           5e-3
 
-# 3-class 학습 (차선/정지선 분리)
+# 3-class 파인튜닝 (배경 / 차선 / 정지선)
 python3 finetune.py \
-    --train_dir ./output_3class/train \
-    --val_dir   ./output_3class/val \
-    --n_classes 3 \
-    --epochs    120 \
-    --lr        5e-3
+    --train_dir    ./output_3class/train \
+    --val_dir      ./output_3class/val \
+    --n_classes    3 \
+    --epochs       120 \
+    --lr           5e-3 \
+    --class_weights 1.0 12.0 12.0
 ```
+
+> **3-class 파인튜닝 참고**: 사전학습 모델(bisenet-0204.pth)은 2-class 출력 헤드를 가집니다.
+> n_classes=3으로 실행하면 헤드 가중치만 랜덤 초기화되고 backbone은 그대로 이어받습니다.
+> scratch보다 수렴이 빠릅니다.
 
 ### STEP 3b: Scratch 학습 (우리 데이터만 사용)
 
 사전학습 가중치 없이 처음부터 학습합니다. 수렴까지 epoch이 더 필요합니다.
 
 ```bash
+# 2-class scratch
 python3 train.py \
     --train_dir ./output_2class/train \
     --val_dir   ./output_2class/val \
     --epochs    300
+
+# 3-class scratch (배경 / 차선 / 정지선)
+python3 train.py \
+    --train_dir    ./output_3class/train \
+    --val_dir      ./output_3class/val \
+    --n_classes    3 \
+    --epochs       300 \
+    --class_weights 1.0 12.0 12.0
 ```
 
 | | finetune.py | train.py |
 |---|---|---|
-| 초기 가중치 | bisenet-0204.pth | 랜덤 초기화 |
+| 초기 가중치 | bisenet-0204.pth (backbone만) | 랜덤 초기화 |
 | 권장 epochs | 120 | 300 |
 | 결과 파일 | finetuned.pth | trained.pth |
-| 출력 폴더 | train_output/ | finetune_output/ |
+| 출력 폴더 | finetune_output/ | train_output/ |
 
 ---
 
@@ -170,10 +189,18 @@ finetune_output/
 학습된 모델의 정확도를 정밀하게 측정합니다.
 
 ```bash
+# 2-class 평가
 python3 diagnose.py \
     --checkpoint ./finetune_output/checkpoints/best.pth \
     --data_dir   ./output_2class/val \
     --output_dir ./diagnostics
+
+# 3-class 평가
+python3 diagnose.py \
+    --checkpoint ./finetune_output/checkpoints/best.pth \
+    --data_dir   ./output_3class/val \
+    --n_classes  3 \
+    --output_dir ./diagnostics_3class
 ```
 
 ### 출력 결과
