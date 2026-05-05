@@ -61,6 +61,81 @@ class EvalDataset(Dataset):
         return img_t, mask_t, str(img_path)
 
 
+def save_viz(img_np, p, t, n, colors, path):
+    c_pred = colors[np.clip(p, 0, len(colors)-1)]
+    overlay_pred = cv2.addWeighted(img_np, 0.6, c_pred, 0.4, 0)
+
+    sample_ious = []
+    for cls in range(n):
+        inter = int(((p==cls)&(t==cls)).sum())
+        union = int(((p==cls)|(t==cls)).sum())
+        if union > 0:
+            sample_ious.append(inter/union)
+    sample_miou = np.mean(sample_ious) if sample_ious else 0.0
+
+    if t is not None:
+        c_gt = colors[np.clip(t, 0, len(colors)-1)]
+        overlay_gt = cv2.addWeighted(img_np, 0.6, c_gt, 0.4, 0)
+        fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+        for ax_row, (col_mask, overlay, title) in enumerate([
+            (c_gt,   overlay_gt,   'GT Overlay'),
+            (c_pred, overlay_pred, f'Pred Overlay  mIoU={sample_miou:.3f}'),
+        ]):
+            axes[ax_row, 0].imshow(img_np);   axes[ax_row, 0].set_title('원본');   axes[ax_row, 0].axis('off')
+            axes[ax_row, 1].imshow(col_mask); axes[ax_row, 1].set_title('마스크'); axes[ax_row, 1].axis('off')
+            axes[ax_row, 2].imshow(overlay);  axes[ax_row, 2].set_title(title);   axes[ax_row, 2].axis('off')
+    else:
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+        axes[0].imshow(img_np);   axes[0].set_title('원본');  axes[0].axis('off')
+        axes[1].imshow(overlay_pred); axes[1].set_title(f'Pred  mIoU={sample_miou:.3f}'); axes[1].axis('off')
+
+    plt.tight_layout()
+    plt.savefig(path, dpi=120, bbox_inches='tight')
+    plt.close()
+
+
+def run_extra_viz(model, device, extra_dir: Path, viz_dir: Path,
+                  image_size, n_classes, num_viz, colors):
+    images_dir = extra_dir / 'images'
+    masks_dir  = extra_dir / 'masks'
+    has_masks  = masks_dir.exists()
+
+    img_paths = sorted(images_dir.glob('*.jpg')) + sorted(images_dir.glob('*.png'))
+    img_paths = img_paths[:num_viz]
+    if not img_paths:
+        print(f'  extra_viz_dir 이미지 없음: {images_dir}')
+        return
+
+    mean = np.array([0.485, 0.456, 0.406])
+    std  = np.array([0.229, 0.224, 0.225])
+    h, w = image_size
+
+    print(f'\nBFMC 추가 시각화: {len(img_paths)}장')
+    for i, img_path in enumerate(tqdm(img_paths, desc='extra viz')):
+        bgr = cv2.imread(str(img_path))
+        if bgr is None:
+            continue
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        rgb_resized = cv2.resize(rgb, (w, h))
+
+        img_f = rgb_resized.astype(np.float32) / 255.0
+        img_f = (img_f - mean) / std
+        img_t = torch.from_numpy(img_f.transpose(2, 0, 1)).float().unsqueeze(0).to(device)
+
+        with torch.no_grad():
+            p = model(img_t)[0].argmax(dim=1)[0].cpu().numpy()
+
+        t = None
+        if has_masks:
+            mask_path = masks_dir / f'{img_path.stem}.png'
+            if mask_path.exists():
+                t = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+                t = cv2.resize(t, (w, h), interpolation=cv2.INTER_NEAREST)
+
+        save_viz(rgb_resized, p, t, n_classes, colors,
+                 viz_dir / f'bfmc_{i:03d}.png')
+
+
 def run(args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
@@ -116,33 +191,7 @@ def run(args):
                 img_np = imgs[0].cpu().numpy().transpose(1, 2, 0)
                 img_np = np.clip((img_np * np.array([0.229,0.224,0.225])
                                   + np.array([0.485,0.456,0.406])) * 255, 0, 255).astype(np.uint8)
-
-                c_gt   = colors[np.clip(t, 0, len(colors)-1)]
-                c_pred = colors[np.clip(p, 0, len(colors)-1)]
-
-                overlay_gt   = cv2.addWeighted(img_np,   0.6, c_gt,   0.4, 0)
-                overlay_pred = cv2.addWeighted(img_np,   0.6, c_pred, 0.4, 0)
-
-                sample_ious = []
-                for cls in range(n):
-                    inter = int(((p==cls)&(t==cls)).sum())
-                    union = int(((p==cls)|(t==cls)).sum())
-                    if union > 0:
-                        sample_ious.append(inter/union)
-                sample_miou = np.mean(sample_ious) if sample_ious else 0.0
-
-                fig, axes = plt.subplots(2, 3, figsize=(18, 10))
-                for ax_row, (main_img, col_mask, overlay, title) in enumerate([
-                    (img_np, c_gt,   overlay_gt,   'GT Overlay'),
-                    (img_np, c_pred, overlay_pred, f'Pred Overlay  mIoU={sample_miou:.3f}'),
-                ]):
-                    axes[ax_row, 0].imshow(main_img);       axes[ax_row, 0].set_title('원본');       axes[ax_row, 0].axis('off')
-                    axes[ax_row, 1].imshow(col_mask);       axes[ax_row, 1].set_title('마스크');     axes[ax_row, 1].axis('off')
-                    axes[ax_row, 2].imshow(overlay);        axes[ax_row, 2].set_title(title);        axes[ax_row, 2].axis('off')
-
-                plt.tight_layout()
-                plt.savefig(viz_dir / f'viz_{viz_count:03d}.png', dpi=120, bbox_inches='tight')
-                plt.close()
+                save_viz(img_np, p, t, n, colors, viz_dir / f'viz_{viz_count:03d}.png')
                 viz_count += 1
 
     class_iou = iou_sum / (iou_count + 1e-8)
@@ -197,8 +246,13 @@ def run(args):
     with open(out_dir / 'metrics.json', 'w') as f:
         json.dump(metrics, f, indent=2, ensure_ascii=False)
 
+    # BFMC 추가 시각화
+    if args.extra_viz_dir:
+        run_extra_viz(model, device, Path(args.extra_viz_dir), viz_dir,
+                      tuple(args.image_size), n, args.num_extra_viz, colors)
+
     print(f'\n결과 저장: {out_dir}')
-    print(f'  metrics.json, confusion_matrix.png, visualizations/ ({viz_count}장)')
+    print(f'  metrics.json, confusion_matrix.png, visualizations/ ({viz_count}장 + extra)')
 
 
 def main():
@@ -210,8 +264,12 @@ def main():
     parser.add_argument('--output_dir',  default='./diagnostics')
     parser.add_argument('--n_classes',   type=int,   default=2)
     parser.add_argument('--image_size',  type=int, nargs=2, default=[512, 1024])
-    parser.add_argument('--num_viz',     type=int,   default=20,
+    parser.add_argument('--num_viz',       type=int, default=20,
                         help='시각화할 샘플 수')
+    parser.add_argument('--extra_viz_dir', default=None,
+                        help='추가 시각화 디렉토리 (images/ 포함, masks/ 있으면 GT도 표시)')
+    parser.add_argument('--num_extra_viz', type=int, default=20,
+                        help='추가 시각화 샘플 수')
     args = parser.parse_args()
     run(args)
 
