@@ -97,17 +97,35 @@ python3 json_to_mask.py --output ./output_3class
 ### STEP 2b: Roboflow(COCO) 데이터 변환
 
 `train_bfmc/` 폴더에 Roboflow에서 내려받은 COCO 데이터를 넣은 뒤 실행합니다.
-이미지는 `bfmc_XXXXX.jpg` 형식으로 자동 rename되어 기존 데이터와 충돌 없이 병합됩니다.
+
+**카테고리 매핑** (나머지 `lane`, `dash_line`은 무시):
+- `line` → class 1 (차선)
+- `intersection` → class 2 (정지선)
+
+**파일/폴더 명명 규칙** (기존 데이터와 구분):
+- 파일: `frame_2115_bfmc_0.jpg` (원본명 + `_bfmc` + aug 인덱스)
+- 폴더: `train_bfmc/`, `val_bfmc/`
 
 ```bash
 # 3-class 변환 (권장)
-python3 coco_to_mask.py --output ./output_3class
+python3 coco_to_mask.py
 
 # 2-class 변환
-python3 coco_to_mask.py --output ./output_2class --binary
+python3 coco_to_mask.py --binary
 ```
 
-train_bfmc 디렉토리 구조:
+출력 구조:
+```
+output_bfmc/
+├── train_bfmc/
+│   ├── images/  ← frame_XXXX_bfmc_N.jpg
+│   └── masks/   ← frame_XXXX_bfmc_N.png
+└── val_bfmc/
+    ├── images/
+    └── masks/
+```
+
+입력 데이터(`train_bfmc/`) 구조:
 ```
 train_bfmc/
 ├── train/
