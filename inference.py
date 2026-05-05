@@ -44,9 +44,10 @@ class Inference:
         self.image_size = image_size
         self.device     = torch.device(device if torch.cuda.is_available() else 'cpu')
 
-        model = BiSeNetV2(n_classes=n_classes, aux_mode='eval')
+        model = BiSeNetV2(n_classes=n_classes, aux_mode='train')
         ckpt  = torch.load(checkpoint, map_location=self.device, weights_only=False)
-        model.load_state_dict(ckpt.get('model_state_dict', ckpt))
+        model.load_state_dict(ckpt.get('model_state_dict', ckpt), strict=False)
+        model.aux_mode = 'eval'
         model.to(self.device).eval()
         self.model = model
         print(f'모델 로드 완료: {checkpoint}  ({self.device})')
