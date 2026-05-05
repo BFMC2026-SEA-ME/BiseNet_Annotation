@@ -2,6 +2,7 @@ images/
 annotations/
 output_2class/
 output_3class/
+train_bfmc/
 finetune_output/
 train_output/
 diagnostics/
