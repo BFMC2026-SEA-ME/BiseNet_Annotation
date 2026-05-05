@@ -208,7 +208,7 @@ python3 train.py \
 | 파라미터 | 기본값 | 설명 |
 |---|---|---|
 | `--image_size` | `512 1024` | 입력 이미지 크기 (H W) |
-| `--lr` | `5e-3` | 학습률 (backbone `lr*0.1`, head `lr*10` 자동 적용) |
+| `--lr` | `5e-3` | 학습률 (backbone `lr`, head `lr*10` 자동 적용) |
 | `--weight_decay` | `5e-4` | Conv weight 정규화 (BN/bias는 0 자동 적용) |
 | `--batch_size` | `8` | 배치 크기 |
 | `--epochs` | `120` | 학습 epoch 수 |
