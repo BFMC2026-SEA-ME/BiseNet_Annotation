@@ -1,29 +1,37 @@
 #!/usr/bin/env python3
 """
-STEP 4: BiSeNet 파인튜닝
+BiSeNet 파인튜닝 — 적응형 하이퍼파라미터
 
-기존 bisenet-0204.pth 를 초기 가중치로 사용해 새 데이터로 추가 학습한다.
+기존 가중치를 초기값으로 사용해 새 데이터로 추가 학습한다.
+
+적응형 기능:
+  - LR warmup + CosineAnnealing
+  - Adaptive class weights  (val IoU 낮은 클래스 → 가중치 자동 증가)
+  - Progressive augmentation (초반 약하게 → 후반 강하게)
+  - Adaptive dice weight    (CE 비중 → Dice 비중으로 점진 전환)
+  - Early stopping
+  - Gradient clipping
 
 사용법:
   python3 finetune.py \
-      --base_model ../bisenet-0204.pth \
-      --train_dir  ./dataset/train \
-      --val_dir    ./dataset/val \
+      --base_model ./train_output/checkpoints/best.pth \
+      --train_dir  ./output_3class/train \
+      --val_dir    ./output_3class/val \
       --output     ./finetune_output \
-      --epochs     30
+      --epochs     100
 """
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
 import cv2
 import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -33,11 +41,11 @@ from model.bisenetv2 import BiSeNetV2
 # ── 데이터셋 ──────────────────────────────────────────────────────────────────
 class LaneDataset(Dataset):
     def __init__(self, roots, image_size: tuple, augment: bool = False):
-        # roots: str | Path | list[str | Path]
         if isinstance(roots, (str, Path)):
             roots = [roots]
-        self.size    = image_size
-        self.augment = augment
+        self.size     = image_size
+        self.augment  = augment
+        self.strength = 0.5  # progressive augmentation (0.0 ~ 1.5)
 
         self.samples = []
         for root in roots:
@@ -60,8 +68,7 @@ class LaneDataset(Dataset):
     def __getitem__(self, idx):
         img_path, mask_path = self.samples[idx]
 
-        img  = cv2.imread(str(img_path))
-        img  = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        img  = cv2.cvtColor(cv2.imread(str(img_path)), cv2.COLOR_BGR2RGB)
         mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
 
         img  = cv2.resize(img,  (self.size[1], self.size[0]))
@@ -71,57 +78,55 @@ class LaneDataset(Dataset):
         if self.augment:
             img, mask = self._augment(img, mask)
 
-        # ImageNet 정규화
         img = img.astype(np.float32) / 255.0
         img = (img - np.array([0.485, 0.456, 0.406])) / np.array([0.229, 0.224, 0.225])
-        img = torch.from_numpy(img.transpose(2, 0, 1)).float()
+        return torch.from_numpy(img.transpose(2, 0, 1)).float(), \
+               torch.from_numpy(mask.astype(np.int64))
 
-        # 마스크: 픽셀값을 그대로 유지 (0=배경, 1=차선, 2=정지선)
-        mask = torch.from_numpy(mask.astype(np.int64))
-        return img, mask
+    def _augment(self, img, mask):
+        s = self.strength  # 0.0(약) ~ 1.5(강)
 
-    def _augment(self, img: np.ndarray, mask: np.ndarray):
-        # 1. 좌우 반전
+        # 항상 적용: horizontal flip
         if np.random.rand() > 0.5:
             img  = cv2.flip(img,  1)
             mask = cv2.flip(mask, 1)
 
-        # 2. 밝기/대비
-        alpha = np.random.uniform(0.6, 1.4)
-        beta  = np.random.randint(-40, 40)
+        # brightness / contrast
+        alpha = np.random.uniform(1.0 - 0.4*s, 1.0 + 0.4*s)
+        beta  = np.random.randint(int(-40*s), int(40*s) + 1)
         img   = np.clip(img.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
 
-        # 3. Hue/Saturation (색조·채도 변화 → 날씨, 노면 색상)
-        if np.random.rand() > 0.4:
+        # HSV jitter
+        if np.random.rand() > max(0.1, 0.4 - 0.1*s):
             hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV).astype(np.float32)
-            hsv[:, :, 0] = (hsv[:, :, 0] + np.random.uniform(-15, 15)) % 180
-            hsv[:, :, 1] = np.clip(hsv[:, :, 1] * np.random.uniform(0.7, 1.3), 0, 255)
+            hsv[:, :, 0] = (hsv[:, :, 0] + np.random.uniform(-15*s, 15*s)) % 180
+            hsv[:, :, 1] = np.clip(hsv[:, :, 1] * np.random.uniform(1.0 - 0.3*s, 1.0 + 0.3*s), 0, 255)
             img = cv2.cvtColor(np.clip(hsv, 0, 255).astype(np.uint8), cv2.COLOR_HSV2RGB)
 
-        # 4. Gaussian blur (모션 블러, 초점 흔들림)
+        # Gaussian blur
         if np.random.rand() > 0.5:
-            ksize = np.random.choice([3, 5])
+            ksize = np.random.choice([3, 5] if s < 1.0 else [3, 5, 7])
             img   = cv2.GaussianBlur(img, (ksize, ksize), 0)
 
-        # 5. 작은 회전 (±10°, 카메라 틸팅)
+        # Rotation
         if np.random.rand() > 0.5:
             h, w  = img.shape[:2]
-            angle = np.random.uniform(-10, 10)
-            M     = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+            angle = np.random.uniform(-10*s, 10*s)
+            M     = cv2.getRotationMatrix2D((w/2, h/2), angle, 1.0)
             img   = cv2.warpAffine(img,  M, (w, h), flags=cv2.INTER_LINEAR,
                                    borderMode=cv2.BORDER_REFLECT_101)
             mask  = cv2.warpAffine(mask, M, (w, h), flags=cv2.INTER_NEAREST,
                                    borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
-        # 6. Gaussian 노이즈
+        # Gaussian noise
         if np.random.rand() > 0.5:
-            noise = np.random.randn(*img.shape).astype(np.float32) * 12
+            noise = np.random.randn(*img.shape).astype(np.float32) * (12 * s)
             img   = np.clip(img.astype(np.float32) + noise, 0, 255).astype(np.uint8)
 
-        # 7. Perspective 왜곡 (차선 시점 변화)
-        if np.random.rand() > 0.5:
+        # Perspective transform
+        if s > 0.3 and np.random.rand() > 0.5:
             h, w = img.shape[:2]
-            d    = 0.08
+            d    = 0.04 + 0.06 * s
             pts1 = np.float32([[0,0],[w,0],[w,h],[0,h]])
             pts2 = np.float32([
                 [w*np.random.uniform(0, d),   h*np.random.uniform(0, d)],
@@ -135,8 +140,8 @@ class LaneDataset(Dataset):
             mask = cv2.warpPerspective(mask, M, (w, h), flags=cv2.INTER_NEAREST,
                                        borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
-        # 8. Random Erasing (랜덤 영역 마스킹 → 오버피팅 방지)
-        if np.random.rand() > 0.5:
+        # Random Erasing (강도 높을 때만)
+        if s > 0.5 and np.random.rand() > 0.5:
             h, w  = img.shape[:2]
             eh    = np.random.randint(h // 8, h // 4)
             ew    = np.random.randint(w // 8, w // 4)
@@ -153,10 +158,10 @@ class DiceLoss(nn.Module):
         super().__init__()
         self.smooth = smooth
 
-    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    def forward(self, logits, targets):
         n_classes = logits.shape[1]
-        probs     = torch.softmax(logits, dim=1)
-        dice      = 0.0
+        probs = torch.softmax(logits, dim=1)
+        dice  = 0.0
         for cls in range(n_classes):
             pred  = probs[:, cls]
             tgt   = (targets == cls).float()
@@ -167,23 +172,23 @@ class DiceLoss(nn.Module):
 
 
 class CombinedLoss(nn.Module):
-    def __init__(self, weight: torch.Tensor = None, dice_weight: float = 0.5):
+    def __init__(self, weight=None, dice_weight: float = 0.3):
         super().__init__()
         self.ce          = nn.CrossEntropyLoss(weight=weight)
         self.dice        = DiceLoss()
         self.dice_weight = dice_weight
 
-    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    def update_dice_weight(self, dice_weight: float):
+        self.dice_weight = float(np.clip(dice_weight, 0.0, 1.0))
+
+    def forward(self, logits, targets):
         return (1 - self.dice_weight) * self.ce(logits, targets) \
              + self.dice_weight       * self.dice(logits, targets)
 
 
-# ── 학습 ─────────────────────────────────────────────────────────────────────
-def compute_miou_batch(preds: torch.Tensor, targets: torch.Tensor,
-                       iou_sum: torch.Tensor, iou_count: torch.Tensor) -> None:
-    """배치 결과를 누적 IoU 합산에 더한다 (전체 평균은 호출자가 계산)."""
-    n_classes = iou_sum.shape[0]
-    for cls in range(n_classes):
+# ── mIoU ─────────────────────────────────────────────────────────────────────
+def compute_miou_batch(preds, targets, iou_sum, iou_count):
+    for cls in range(iou_sum.shape[0]):
         inter = ((preds == cls) & (targets == cls)).sum().item()
         union = ((preds == cls) | (targets == cls)).sum().item()
         if union > 0:
@@ -191,6 +196,38 @@ def compute_miou_batch(preds: torch.Tensor, targets: torch.Tensor,
             iou_count[cls] += 1
 
 
+def evaluate(model, val_loader, device, n_classes):
+    """val 전체를 돌며 per-class IoU 반환."""
+    model.eval()
+    model.aux_mode = 'eval'
+    iou_sum   = torch.zeros(n_classes)
+    iou_count = torch.zeros(n_classes)
+    with torch.no_grad():
+        for imgs, masks in val_loader:
+            imgs, masks = imgs.to(device), masks.to(device)
+            preds = model(imgs)[0].argmax(dim=1)
+            compute_miou_batch(preds.cpu(), masks.cpu(), iou_sum, iou_count)
+    return (iou_sum / (iou_count + 1e-8)).numpy()
+
+
+# ── Adaptive class weights ────────────────────────────────────────────────────
+def adapt_weights(current_weights: np.ndarray, per_class_iou: np.ndarray,
+                  alpha: float = 0.3, min_w: float = 0.5, max_w: float = 20.0) -> np.ndarray:
+    """
+    IoU가 낮은 클래스에 더 높은 가중치 부여.
+    class 0(배경)은 항상 1.0으로 고정.
+    EMA로 급격한 변화 방지.
+    """
+    inv_iou = 1.0 / (per_class_iou + 1e-6)
+    scale   = current_weights[1:].mean() / (inv_iou[1:].mean() + 1e-8)
+    target  = np.concatenate([[1.0], inv_iou[1:] * scale])
+    target  = np.clip(target, min_w, max_w)
+    new_w   = (1 - alpha) * current_weights + alpha * target
+    new_w[0] = 1.0
+    return new_w
+
+
+# ── 학습 ─────────────────────────────────────────────────────────────────────
 def train(args):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f'Device: {device}')
@@ -201,42 +238,36 @@ def train(args):
     ckpt = torch.load(args.base_model, map_location=device, weights_only=False)
     sd   = ckpt.get('model_state_dict', ckpt.get('state_dict', ckpt))
 
-    # shape 불일치 키는 스킵 (strict=False는 missing key만 스킵, shape mismatch는 에러)
-    model_sd   = model.state_dict()
-    filtered   = {k: v for k, v in sd.items()
-                  if k in model_sd and v.shape == model_sd[k].shape}
-    skipped    = [k for k in sd if k not in filtered]
+    model_sd  = model.state_dict()
+    filtered  = {k: v for k, v in sd.items()
+                 if k in model_sd and v.shape == model_sd[k].shape}
+    skipped   = [k for k in sd if k not in filtered]
     model.load_state_dict(filtered, strict=False)
     print(f'기존 가중치 로드: {args.base_model}')
     print(f'  로드: {len(filtered)}개  스킵(shape 불일치): {len(skipped)}개')
     model.to(device)
 
     # ── 데이터 ──
-    h, w      = args.image_size
-    train_ds  = LaneDataset(args.train_dir, (h, w), augment=True)
-    val_ds    = LaneDataset(args.val_dir,   (h, w), augment=False) if args.val_dir else None
+    h, w     = args.image_size
+    train_ds = LaneDataset(args.train_dir, (h, w), augment=True)
+    val_ds   = LaneDataset(args.val_dir,   (h, w), augment=False) if args.val_dir else None
 
     train_loader = DataLoader(train_ds, batch_size=args.batch_size,
-                              shuffle=True, num_workers=4, pin_memory=True, drop_last=True)
+                              shuffle=True,  num_workers=4, pin_memory=True, drop_last=True)
     val_loader   = DataLoader(val_ds,   batch_size=args.batch_size,
                               shuffle=False, num_workers=4, pin_memory=True) if val_ds else None
 
-    # ── 옵티마이저 ──
-    # BN/bias는 weight_decay=0, head/aux는 lr*10 (4-group 전략)
+    # ── 옵티마이저: BN/bias는 wd=0, head/aux는 lr*10 ──
     wd_params, nowd_params, lr_mul_wd_params, lr_mul_nowd_params = [], [], [], []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
         is_head = 'head' in name or 'aux' in name
-        is_nowd = param.ndim == 1  # BN weight/bias, bias
-        if is_head and not is_nowd:
-            lr_mul_wd_params.append(param)
-        elif is_head and is_nowd:
-            lr_mul_nowd_params.append(param)
-        elif not is_head and not is_nowd:
-            wd_params.append(param)
-        else:
-            nowd_params.append(param)
+        is_nowd = param.ndim == 1
+        if   is_head and not is_nowd: lr_mul_wd_params.append(param)
+        elif is_head and     is_nowd: lr_mul_nowd_params.append(param)
+        elif not is_nowd:             wd_params.append(param)
+        else:                         nowd_params.append(param)
 
     optimizer = optim.AdamW([
         {'params': wd_params,          'lr': args.lr,      'weight_decay': args.weight_decay},
@@ -245,21 +276,34 @@ def train(args):
         {'params': lr_mul_nowd_params,  'lr': args.lr * 10, 'weight_decay': 0},
     ])
 
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=args.epochs, eta_min=args.lr * 0.01
+    # ── LR 스케줄러: warmup → cosine ──
+    warmup_scheduler = optim.lr_scheduler.LinearLR(
+        optimizer, start_factor=0.1, end_factor=1.0,
+        total_iters=args.warmup_epochs,
+    )
+    cosine_scheduler = optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, args.epochs - args.warmup_epochs),
+        eta_min=args.lr * 0.01,
+    )
+    scheduler = optim.lr_scheduler.SequentialLR(
+        optimizer,
+        schedulers=[warmup_scheduler, cosine_scheduler],
+        milestones=[args.warmup_epochs],
     )
 
-    weight    = torch.tensor(args.class_weights).to(device)
-    criterion = CombinedLoss(weight=weight, dice_weight=0.5)
+    # ── 손실 함수 ──
+    class_weights = np.array(args.class_weights, dtype=np.float32)
+    weight_tensor = torch.tensor(class_weights).to(device)
+    criterion     = CombinedLoss(weight=weight_tensor, dice_weight=0.3)
 
-    # ── 출력 디렉토리 ──
     out_dir  = Path(args.output)
     ckpt_dir = out_dir / 'checkpoints'
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    best_miou   = 0.0
-    best_path   = ckpt_dir / 'best.pth'
-    start_epoch = 0
+    best_miou        = 0.0
+    best_path        = ckpt_dir / 'best.pth'
+    start_epoch      = 0
+    no_improve_count = 0
 
     # ── 재개 ──
     if args.resume:
@@ -267,34 +311,56 @@ def train(args):
         model.load_state_dict(ckpt_r['model_state_dict'])
         optimizer.load_state_dict(ckpt_r['optimizer_state_dict'])
         scheduler.load_state_dict(ckpt_r['scheduler_state_dict'])
-        start_epoch = ckpt_r['epoch'] + 1
-        best_miou   = ckpt_r.get('best_miou', 0.0)
+        start_epoch      = ckpt_r['epoch'] + 1
+        best_miou        = ckpt_r.get('best_miou', 0.0)
+        class_weights    = ckpt_r.get('class_weights', class_weights)
+        no_improve_count = ckpt_r.get('no_improve_count', 0)
         print(f'학습 재개: epoch {start_epoch}  best_mIoU={best_miou:.4f}')
 
-    print(f'\n학습 시작: {args.epochs} epochs, batch={args.batch_size}, lr={args.lr}')
+    print(f'\n학습 시작 (finetune): {args.epochs} epochs, batch={args.batch_size}, lr={args.lr}')
+    print(f'  warmup={args.warmup_epochs}ep  early_stop patience={args.early_stop_patience}  grad_clip={args.grad_clip}')
+    print(f'  초기 class weights: {class_weights}')
 
-    import time
     train_start = time.time()
     epoch_times = []
 
     for epoch in range(start_epoch, args.epochs):
         epoch_start = time.time()
+        current_lr  = optimizer.param_groups[0]['lr']
 
-        # ── train ──
+        # ── Progressive augmentation ──
+        # 0~30%: strength 0.5 / 30~70%: 0.5→1.2 선형 증가 / 70%~: 1.2 고정
+        prog = epoch / args.epochs
+        if prog < 0.3:
+            aug_strength = 0.5
+        elif prog < 0.7:
+            aug_strength = 0.5 + (prog - 0.3) / 0.4 * 0.7
+        else:
+            aug_strength = 1.2
+        train_ds.strength = aug_strength
+
+        # ── Adaptive dice weight: 0.3 → 0.7 (처음 60% 구간에서 선형 증가) ──
+        dice_w = min(0.7, 0.3 + prog / 0.6 * 0.4)
+        criterion.update_dice_weight(dice_w)
+
+        # ── Train ──
         model.train()
         model.aux_mode = 'train'
         total_loss = 0.0
 
-        pbar = tqdm(train_loader, desc=f'Epoch {epoch+1:02d}/{args.epochs}')
+        criterion.ce = nn.CrossEntropyLoss(
+            weight=torch.tensor(class_weights, dtype=torch.float32).to(device)
+        )
+
+        pbar = tqdm(train_loader,
+                    desc=f'Epoch {epoch+1:03d}/{args.epochs}  '
+                         f'lr={current_lr:.2e}  aug={aug_strength:.2f}  dice_w={dice_w:.2f}')
         for imgs, masks in pbar:
             imgs, masks = imgs.to(device), masks.to(device)
             optimizer.zero_grad()
 
-            outputs  = model(imgs)
-            logits   = outputs[0]
-            loss     = criterion(logits, masks)
-
-            # auxiliary 손실 (BiSeNetV2 train 모드)
+            outputs = model(imgs)
+            loss    = criterion(outputs[0], masks)
             if len(outputs) > 1:
                 for aux_out in outputs[1:]:
                     if aux_out.shape[2:] != masks.shape[1:]:
@@ -303,6 +369,8 @@ def train(args):
                     loss = loss + 0.4 * criterion(aux_out, masks)
 
             loss.backward()
+            if args.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
             optimizer.step()
             total_loss += loss.item()
             pbar.set_postfix({'loss': f'{loss.item():.4f}'})
@@ -310,88 +378,83 @@ def train(args):
         avg_loss = total_loss / len(train_loader)
         scheduler.step()
 
-        # ── val ──
+        # ── Val + Adaptive weights ──
         miou = 0.0
         if val_loader:
-            model.eval()
-            model.aux_mode = 'eval'
-            iou_sum   = torch.zeros(args.n_classes)
-            iou_count = torch.zeros(args.n_classes)
-            with torch.no_grad():
-                for imgs, masks in val_loader:
-                    imgs, masks = imgs.to(device), masks.to(device)
-                    preds = model(imgs)[0].argmax(dim=1)
-                    compute_miou_batch(preds.cpu(), masks.cpu(), iou_sum, iou_count)
-            miou = (iou_sum / (iou_count + 1e-8)).mean().item()
+            per_class_iou = evaluate(model, val_loader, device, args.n_classes)
+            miou = float(per_class_iou.mean())
 
-        # ── 시간 계산 ──
+            if (epoch + 1) % args.weight_update_interval == 0:
+                class_weights = adapt_weights(class_weights, per_class_iou,
+                                              alpha=args.weight_adapt_alpha)
+                iou_str = '  '.join(f'cls{c}={per_class_iou[c]:.3f}' for c in range(args.n_classes))
+                w_str   = '  '.join(f'w{c}={class_weights[c]:.2f}' for c in range(args.n_classes))
+                print(f'  [weights 업데이트]  {iou_str}')
+                print(f'                      {w_str}')
+
+        # ── 시간 ──
         epoch_elapsed = time.time() - epoch_start
         epoch_times.append(epoch_elapsed)
-        avg_epoch_time = sum(epoch_times) / len(epoch_times)
-        remaining_epochs = args.epochs - (epoch + 1)
-        eta_sec = avg_epoch_time * remaining_epochs
+        eta_sec       = (sum(epoch_times) / len(epoch_times)) * (args.epochs - epoch - 1)
         total_elapsed = time.time() - train_start
 
-        def fmt_time(sec):
-            h, m, s = int(sec // 3600), int((sec % 3600) // 60), int(sec % 60)
-            return f'{h:02d}:{m:02d}:{s:02d}' if h > 0 else f'{m:02d}:{s:02d}'
+        def fmt(sec):
+            h2, m, s2 = int(sec//3600), int((sec%3600)//60), int(sec%60)
+            return f'{h2:02d}:{m:02d}:{s2:02d}' if h2 > 0 else f'{m:02d}:{s2:02d}'
 
-        eta_str     = fmt_time(eta_sec)
-        elapsed_str = fmt_time(total_elapsed)
-        epoch_str   = fmt_time(epoch_elapsed)
+        print(f'  loss={avg_loss:.4f}  val_mIoU={miou:.4f}'
+              f'  | 에폭:{fmt(epoch_elapsed)}  경과:{fmt(total_elapsed)}  남은:{fmt(eta_sec)}')
 
-        if val_loader:
-            print(f'  loss={avg_loss:.4f}  val_mIoU={miou:.4f}'
-                  f'  | 에폭:{epoch_str}  경과:{elapsed_str}  남은시간:{eta_str}')
-        else:
-            print(f'  loss={avg_loss:.4f}'
-                  f'  | 에폭:{epoch_str}  경과:{elapsed_str}  남은시간:{eta_str}')
-
-        # best 저장
+        # ── Best 저장 ──
         if miou > best_miou:
-            best_miou = miou
+            best_miou        = miou
+            no_improve_count = 0
             torch.save({
-                'epoch': epoch,
+                'epoch':                epoch,
                 'model_state_dict':     model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': scheduler.state_dict(),
-                'best_miou': best_miou,
-                'args': vars(args),
+                'best_miou':            best_miou,
+                'class_weights':        class_weights,
+                'no_improve_count':     no_improve_count,
+                'args':                 vars(args),
             }, best_path)
             print(f'  ✓ best 저장: mIoU={best_miou:.4f}')
+        else:
+            no_improve_count += 1
 
-        # 주기적 체크포인트
+        # ── Early stopping ──
+        if args.early_stop_patience > 0 and no_improve_count >= args.early_stop_patience:
+            print(f'\n  Early stopping: {no_improve_count} epochs 동안 개선 없음.')
+            break
+
         if (epoch + 1) % args.save_interval == 0:
-            ep_path = ckpt_dir / f'epoch_{epoch+1:03d}.pth'
             torch.save({
-                'epoch': epoch,
+                'epoch':                epoch,
                 'model_state_dict':     model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': scheduler.state_dict(),
-                'best_miou': best_miou,
-            }, ep_path)
+                'best_miou':            best_miou,
+                'class_weights':        class_weights,
+                'no_improve_count':     no_improve_count,
+            }, ckpt_dir / f'epoch_{epoch+1:03d}.pth')
 
-    total_time = fmt_time(time.time() - train_start)
+    total_time = fmt(time.time() - train_start)
     print(f'\n학습 완료!  총 소요 시간: {total_time}')
     print(f'  best 모델: {best_path}  (mIoU={best_miou:.4f})')
 
-    # ONNX 변환 (best.pth 기준)
-    print(f'\nONNX 변환 중...')
+    # ── ONNX 변환 ──
+    print('\nONNX 변환 중...')
     try:
         onnx_path = out_dir / 'best.onnx'
-        h, w = args.image_size
         model.eval()
         model.aux_mode = 'eval'
-
-        # best.pth 로드
         ckpt = torch.load(best_path, map_location=device, weights_only=False)
         model.load_state_dict(ckpt['model_state_dict'])
-
         dummy = torch.zeros(1, 3, h, w).to(device)
         torch.onnx.export(
             model, dummy, str(onnx_path),
-            input_names=['input'],
-            output_names=['output'],
+            input_names=['input'], output_names=['output'],
             opset_version=11,
             dynamic_axes={'input': {0: 'batch'}, 'output': {0: 'batch'}},
         )
@@ -402,29 +465,36 @@ def train(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--base_model',    default='./bisenet-0204.pth',
-                        help='파인튜닝 시작 가중치')
-    parser.add_argument('--train_dir',     nargs='+', default=['./output_2class/train'],
+    parser.add_argument('--base_model',              default='./bisenet-0204.pth',
+                        help='파인튜닝 시작 가중치 (.pth)')
+    parser.add_argument('--train_dir',               nargs='+', default=['./output_3class/train'],
                         help='학습 디렉토리 (여러 개 가능)')
-    parser.add_argument('--val_dir',       nargs='+', default=None,
+    parser.add_argument('--val_dir',                 nargs='+', default=None,
                         help='검증 디렉토리 (여러 개 가능, 생략 가능)')
-    parser.add_argument('--output',        default='./finetune_output')
-    parser.add_argument('--n_classes',     type=int,   default=2)
-    parser.add_argument('--epochs',        type=int,   default=120)
-    parser.add_argument('--batch_size',    type=int,   default=8)
-    parser.add_argument('--lr',            type=float, default=5e-3,
-                        help='파인튜닝 LR (head는 lr*10 적용)')
-    parser.add_argument('--weight_decay',  type=float, default=5e-4,
-                        help='Weight decay (conv weights 전용, BN/bias는 0)')
-    parser.add_argument('--class_weights', type=float, nargs='+', default=[1.0, 12.0],
-                        help='클래스 가중치 [배경, 차선, ...]')
-    parser.add_argument('--image_size',    type=int, nargs=2, default=[512, 1024],
-                        help='(H W), 32의 배수')
-    parser.add_argument('--save_interval', type=int,   default=10)
-    parser.add_argument('--resume',        default=None,
+    parser.add_argument('--output',                  default='./finetune_output')
+    parser.add_argument('--n_classes',               type=int,   default=3)
+    parser.add_argument('--epochs',                  type=int,   default=100)
+    parser.add_argument('--batch_size',              type=int,   default=8)
+    parser.add_argument('--lr',                      type=float, default=1e-3,
+                        help='파인튜닝 LR (scratch보다 낮게, head는 lr*10 적용)')
+    parser.add_argument('--weight_decay',            type=float, default=5e-4)
+    parser.add_argument('--class_weights',           type=float, nargs='+', default=[1.0, 12.0, 12.0])
+    parser.add_argument('--image_size',              type=int,   nargs=2,   default=[512, 1024])
+    parser.add_argument('--save_interval',           type=int,   default=10)
+    parser.add_argument('--resume',                  default=None,
                         help='체크포인트 경로 (이어서 학습할 때 사용)')
+    # ── 적응형 파라미터 ──
+    parser.add_argument('--warmup_epochs',           type=int,   default=5,
+                        help='LR linear warmup 에폭 수 (파인튜닝은 짧게)')
+    parser.add_argument('--weight_update_interval',  type=int,   default=10,
+                        help='class weights 업데이트 주기 (에폭)')
+    parser.add_argument('--weight_adapt_alpha',      type=float, default=0.3,
+                        help='class weights EMA 계수 (0=고정, 1=즉시반영)')
+    parser.add_argument('--early_stop_patience',     type=int,   default=30,
+                        help='early stopping patience (0=비활성화)')
+    parser.add_argument('--grad_clip',               type=float, default=1.0,
+                        help='gradient clipping max norm (0=비활성화)')
     args = parser.parse_args()
-
     train(args)
 
 
