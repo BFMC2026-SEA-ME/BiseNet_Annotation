@@ -1,13 +1,5 @@
-images/
-annotations/
-output_2class/
-output_3class/
-train_bfmc/
-output_bfmc/
-finetune_output/
-train_output/
-diagnostics/
 __pycache__/
 *.pyc
 *.pth
 *.onnx
+dataset.zip

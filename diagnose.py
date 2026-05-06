@@ -81,12 +81,12 @@ def save_viz(img_np, p, t, n, colors, path):
             (c_gt,   overlay_gt,   'GT Overlay'),
             (c_pred, overlay_pred, f'Pred Overlay  mIoU={sample_miou:.3f}'),
         ]):
-            axes[ax_row, 0].imshow(img_np);   axes[ax_row, 0].set_title('원본');   axes[ax_row, 0].axis('off')
-            axes[ax_row, 1].imshow(col_mask); axes[ax_row, 1].set_title('마스크'); axes[ax_row, 1].axis('off')
+            axes[ax_row, 0].imshow(img_np);   axes[ax_row, 0].set_title('Image');  axes[ax_row, 0].axis('off')
+            axes[ax_row, 1].imshow(col_mask); axes[ax_row, 1].set_title('Mask');   axes[ax_row, 1].axis('off')
             axes[ax_row, 2].imshow(overlay);  axes[ax_row, 2].set_title(title);   axes[ax_row, 2].axis('off')
     else:
         fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-        axes[0].imshow(img_np);   axes[0].set_title('원본');  axes[0].axis('off')
+        axes[0].imshow(img_np);       axes[0].set_title('Image'); axes[0].axis('off')
         axes[1].imshow(overlay_pred); axes[1].set_title(f'Pred  mIoU={sample_miou:.3f}'); axes[1].axis('off')
 
     plt.tight_layout()
@@ -226,7 +226,7 @@ def run(args):
         for j in range(n):
             ax.text(j, i, str(conf_mat[i, j]), ha='center', va='center',
                     color='white' if conf_mat[i, j] > thresh else 'black')
-    ax.set_xlabel('예측'); ax.set_ylabel('실제')
+    ax.set_xlabel('Predicted'); ax.set_ylabel('Ground Truth')
     ax.set_title('Confusion Matrix')
     plt.tight_layout()
     plt.savefig(out_dir / 'confusion_matrix.png', dpi=150)

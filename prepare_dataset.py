@@ -144,7 +144,12 @@ def process_bfmc_data(bfmc_root: Path, out_train: Path, out_val: Path, binary: b
                         if len(seg) < 6:
                             continue
                         pts = np.array(seg, dtype=np.float32).reshape(-1, 2).astype(np.int32)
-                        cv2.fillPoly(mask, [pts], color=cls)
+                        if cls == 2:
+                            # 정지선(교차로)은 lab과 동일하게 polyline으로 처리
+                            cv2.polylines(mask, [pts], isClosed=True,
+                                          color=cls, thickness=LANE_THICKNESS)
+                        else:
+                            cv2.fillPoly(mask, [pts], color=cls)
 
             shutil.copy(src_img, out / 'images' / f'{stem}.jpg')
             cv2.imwrite(str(out / 'masks' / f'{stem}.png'), mask)
