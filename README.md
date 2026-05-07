@@ -323,3 +323,10 @@ python3 inference.py \
 ---
 
 python3 finetune.py --base_model ./finetune_output/checkpoints/best.pth --train_dir ./dataset/train --val_dir ./dataset/val --n_classes 3 --class_weights 1.0 12.0 12.0 --epochs 120 --lr 5e-3
+
+
+---
+
+For 영교
+python3 annotate_lanes_web.py --images ./dataset_newLab/images --ann ./dataset_newLab/annotations --port   5001 
+500~727
