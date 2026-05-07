@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
@@ -161,19 +162,30 @@ def run(args):
     viz_dir.mkdir(parents=True, exist_ok=True)
 
     n = args.n_classes
-    iou_sum   = np.zeros(n)
-    iou_count = np.zeros(n)
-    conf_mat  = np.zeros((n, n), dtype=np.int64)
+    iou_sum    = np.zeros(n)
+    iou_count  = np.zeros(n)
+    biou_sum   = np.zeros(n)   # Boundary IoU
+    biou_count = np.zeros(n)
+    conf_mat   = np.zeros((n, n), dtype=np.int64)
     total_correct = total_pixels = 0
+    infer_time = 0.0            # 순수 모델 추론 시간(초)
 
     colors = np.array([[0,0,0],[255,0,0],[0,255,0],[0,0,255],[255,255,0]], dtype=np.uint8)
-    viz_count = 0
+    viz_count  = 0
+    bnd_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
 
     with torch.no_grad():
         for imgs, masks, img_paths in tqdm(loader, desc='평가 중'):
             imgs  = imgs.to(device)
             masks = masks.to(device)
+
+            # ── 순수 추론 시간 측정 ──────────────────────────────
+            t0 = time.perf_counter()
             preds = model(imgs)[0].argmax(dim=1)
+            if device.type == 'cuda':
+                torch.cuda.synchronize()
+            infer_time += time.perf_counter() - t0
+            # ─────────────────────────────────────────────────────
 
             total_correct += (preds == masks).sum().item()
             total_pixels  += masks.numel()
@@ -188,11 +200,21 @@ def run(args):
                     iou_sum[cls]   += inter / union
                     iou_count[cls] += 1
 
+                # Boundary IoU: dilation - erosion 으로 경계 픽셀 추출
+                pm = (p == cls).astype(np.uint8)
+                tm = (t == cls).astype(np.uint8)
+                pb = cv2.dilate(pm, bnd_kernel) - cv2.erode(pm, bnd_kernel)
+                tb = cv2.dilate(tm, bnd_kernel) - cv2.erode(tm, bnd_kernel)
+                b_inter = int(((pb > 0) & (tb > 0)).sum())
+                b_union = int(((pb > 0) | (tb > 0)).sum())
+                if b_union > 0:
+                    biou_sum[cls]   += b_inter / b_union
+                    biou_count[cls] += 1
+
             for tc in range(n):
                 for pc in range(n):
                     conf_mat[tc, pc] += int(((t == tc) & (p == pc)).sum())
 
-            # 시각화
             if viz_count < args.num_viz:
                 img_np = imgs[0].cpu().numpy().transpose(1, 2, 0)
                 img_np = np.clip((img_np * np.array([0.229,0.224,0.225])
@@ -200,28 +222,58 @@ def run(args):
                 save_viz(img_np, p, t, n, colors, viz_dir / f'viz_{viz_count:03d}.png')
                 viz_count += 1
 
-    class_iou = iou_sum / (iou_count + 1e-8)
-    miou      = float(np.nanmean(class_iou))
-    accuracy  = total_correct / total_pixels
+    # ── 지표 계산 ─────────────────────────────────────────────────
+    class_iou  = iou_sum  / (iou_count  + 1e-8)
+    class_biou = biou_sum / (biou_count + 1e-8)
+    miou       = float(np.nanmean(class_iou))
+    mbiou      = float(np.nanmean(class_biou))
+    pixel_acc  = total_correct / total_pixels
 
-    precision = np.zeros(n)
-    recall    = np.zeros(n)
+    precision  = np.zeros(n)
+    recall     = np.zeros(n)
+    class_acc  = np.zeros(n)   # per-class pixel accuracy (mAcc 계산용)
     for cls in range(n):
         tp = conf_mat[cls, cls]
         fp = conf_mat[:, cls].sum() - tp
         fn = conf_mat[cls, :].sum() - tp
-        precision[cls] = tp / (tp + fp + 1e-8)
-        recall[cls]    = tp / (tp + fn + 1e-8)
+        gt_total = conf_mat[cls, :].sum()
+        precision[cls]  = tp / (tp + fp + 1e-8)
+        recall[cls]     = tp / (tp + fn + 1e-8)
+        class_acc[cls]  = tp / (gt_total + 1e-8)  # 해당 클래스 GT 중 맞춘 비율
 
-    print(f'\n{"="*55}')
-    print(f'  Accuracy : {accuracy:.4f}')
-    print(f'  mIoU     : {miou:.4f}')
-    print(f'{"="*55}')
-    print(f'{"클래스":<12} {"IoU":>8} {"Precision":>12} {"Recall":>10}')
-    print('-'*45)
+    f1       = 2 * precision * recall / (precision + recall + 1e-8)
+    mean_f1  = float(np.nanmean(f1))
+    macc     = float(np.nanmean(class_acc))
+
+    n_samples  = len(dataset)
+    fps        = n_samples / infer_time if infer_time > 0 else 0.0
+    latency_ms = (infer_time / n_samples * 1000) if n_samples > 0 else 0.0
+
+    # ── 출력 ──────────────────────────────────────────────────────
+    W = 62
+    print(f'\n{"="*W}')
+    print('  [지표 설명]')
+    print(f'  {"Pixel Accuracy":<16}: 전체 픽셀 중 맞춘 비율. 배경이 많으면 과대평가됨.')
+    print(f'  {"mAcc":<16}: 클래스별 픽셀 accuracy 평균. 클래스 불균형에 강건.')
+    print(f'  {"mIoU":<16}: 예측/정답 교집합÷합집합 평균. 세그멘테이션 표준 지표.')
+    print(f'  {"mean F1 (Dice)":<16}: 2×P×R/(P+R). 얇고 희소한 차선에 mIoU보다 민감.')
+    print(f'  {"mean B-IoU":<16}: 경계 픽셀만 평가. 차선 윤곽 정밀도에 특화.')
+    print(f'  {"FPS / Latency":<16}: 초당 처리 프레임수 / 1장 처리 시간.')
+    print(f'{"="*W}')
+    print(f'  Pixel Accuracy  : {pixel_acc:.4f}')
+    print(f'  mAcc            : {macc:.4f}')
+    print(f'  mIoU            : {miou:.4f}')
+    print(f'  mean F1 (Dice)  : {mean_f1:.4f}')
+    print(f'  mean B-IoU      : {mbiou:.4f}')
+    print(f'  FPS             : {fps:.1f}  (latency {latency_ms:.1f} ms/frame)')
+    print(f'{"="*W}')
+    print(f'  {"클래스":<12} {"IoU":>7} {"B-IoU":>7} {"Precision":>10} {"Recall":>8} {"F1":>7} {"Acc":>7}')
+    print(f'  {"-"*(W-2)}')
     for cls in range(n):
         name = '배경' if cls == 0 else f'차선(cls{cls})'
-        print(f'{name:<12} {class_iou[cls]:>8.4f} {precision[cls]:>12.4f} {recall[cls]:>10.4f}')
+        print(f'  {name:<12} {class_iou[cls]:>7.4f} {class_biou[cls]:>7.4f}'
+              f' {precision[cls]:>10.4f} {recall[cls]:>8.4f}'
+              f' {f1[cls]:>7.4f} {class_acc[cls]:>7.4f}')
 
     # confusion matrix 이미지 저장
     fig, ax = plt.subplots(figsize=(6, 5))
@@ -239,12 +291,22 @@ def run(args):
     plt.close()
 
     metrics = {
-        'accuracy': accuracy,
-        'miou': miou,
+        'pixel_accuracy': pixel_acc,
+        'macc':           macc,
+        'miou':           miou,
+        'mean_f1':        mean_f1,
+        'mean_biou':      mbiou,
+        'fps':            fps,
+        'latency_ms':     latency_ms,
         'per_class': {
-            f'class_{c}': {'iou': float(class_iou[c]),
-                           'precision': float(precision[c]),
-                           'recall': float(recall[c])}
+            f'class_{c}': {
+                'iou':       float(class_iou[c]),
+                'biou':      float(class_biou[c]),
+                'precision': float(precision[c]),
+                'recall':    float(recall[c]),
+                'f1':        float(f1[c]),
+                'acc':       float(class_acc[c]),
+            }
             for c in range(n)
         },
         'confusion_matrix': conf_mat.tolist(),
