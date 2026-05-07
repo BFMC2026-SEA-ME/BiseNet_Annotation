@@ -244,7 +244,7 @@ HTML_TEMPLATE = """
                 <button class="btn-primary" onclick="finishLane()">Finish Lane (Space)</button>
                 <button class="btn-secondary" onclick="undoPoint()">Undo Point (U)</button>
                 <button class="btn-secondary" onclick="resetImage()">Reset Image (R)</button>
-                <button class="btn-primary" onclick="nextImage()">Next Image (Enter/→)</button>
+                <button class="btn-primary" onclick="nextImage()">Next Image (F/→)</button>
                 <button class="btn-secondary" onclick="prevImage()">Previous (←)</button>
                 <button class="btn-danger" onclick="skipImage()">Skip Image (S)</button>
             </div>
@@ -316,7 +316,7 @@ HTML_TEMPLATE = """
                     <span class="key">Finish lane</span>
                 </div>
                 <div class="shortcut">
-                    <span>Enter / →</span>
+                    <span>F / →</span>
                     <span class="key">Next image</span>
                 </div>
                 <div class="shortcut">
@@ -424,8 +424,8 @@ HTML_TEMPLATE = """
                     e.preventDefault();
                     finishLane();
                 }
-                // Enter or Right Arrow - next image
-                else if (e.key === 'Enter' || e.key === 'ArrowRight') {
+                // F or Right Arrow - next image
+                else if (e.key === 'f' || e.key === 'F' || e.key === 'ArrowRight') {
                     e.preventDefault();
                     nextImage();
                 }
