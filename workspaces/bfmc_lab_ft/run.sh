@@ -1,6 +1,6 @@
 #!/bin/bash
-# BFMC → Lab 파인튜닝 → 진단
-# bfmc_only/output/checkpoints/best.pth 를 시작점으로 BFMC+Lab 데이터 추가 학습
+# BFMC+Lab 파인튜닝 → 진단
+# bfmc_lab/output/checkpoints/best.pth 를 시작점으로 BFMC+Lab 데이터 추가 학습
 # 실행: bash workspaces/bfmc_lab_ft/run.sh
 
 set -e
@@ -19,7 +19,7 @@ WARMUP_EPOCHS=5
 EARLY_STOP=30
 # ──────────────────────────────────────────────────────────
 
-BASE_MODEL="$ROOT/workspaces/bfmc_only/output/checkpoints/best.pth"
+BASE_MODEL="$ROOT/workspaces/bfmc_lab/output/checkpoints/best.pth"
 BFMC_TRAIN="$ROOT/output_bfmc/train_bfmc_clean"
 BFMC_VAL="$ROOT/output_bfmc/val_bfmc"
 LAB_TRAIN="$ROOT/output_3class/train"
@@ -28,7 +28,7 @@ OUTPUT="$WORKSPACE/output"
 DIAG="$WORKSPACE/diagnostics"
 
 echo "======================================================"
-echo " BFMC → Lab  |  finetune  |  3-class"
+echo " BFMC+Lab  |  finetune  |  3-class"
 echo " base model : $BASE_MODEL"
 echo " train: $(ls $BFMC_TRAIN/images/*.jpg 2>/dev/null | wc -l)장(BFMC) + $(ls $LAB_TRAIN/images/*.jpg 2>/dev/null | wc -l)장(Lab)"
 echo " val  : $(ls $BFMC_VAL/images/*.jpg 2>/dev/null | wc -l)장(BFMC) + $(ls $LAB_VAL/images/*.jpg 2>/dev/null | wc -l)장(Lab)"
