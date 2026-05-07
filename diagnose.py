@@ -267,13 +267,23 @@ def run(args):
     print(f'  mean B-IoU      : {mbiou:.4f}')
     print(f'  FPS             : {fps:.1f}  (latency {latency_ms:.1f} ms/frame)')
     print(f'{"="*W}')
-    print(f'  {"클래스":<12} {"IoU":>7} {"B-IoU":>7} {"Precision":>10} {"Recall":>8} {"F1":>7} {"Acc":>7}')
+    print(f'  {"클래스":<12} {"IoU(6f)":>10} {"B-IoU":>7} {"Precision":>10} {"Recall":>8} {"F1":>7} {"Acc":>7}')
     print(f'  {"-"*(W-2)}')
     for cls in range(n):
         name = '배경' if cls == 0 else f'차선(cls{cls})'
-        print(f'  {name:<12} {class_iou[cls]:>7.4f} {class_biou[cls]:>7.4f}'
+        print(f'  {name:<12} {class_iou[cls]:>10.6f} {class_biou[cls]:>7.4f}'
               f' {precision[cls]:>10.4f} {recall[cls]:>8.4f}'
               f' {f1[cls]:>7.4f} {class_acc[cls]:>7.4f}')
+
+    # IoU 누산 raw 값 출력 (반올림 버그 디버그용)
+    print(f'\n  [IoU raw 누산값]')
+    print(f'  {"클래스":<12} {"iou_sum":>12} {"iou_count":>10} {"GT픽셀(전체)":>14} {"Pred픽셀(전체)":>16}')
+    for cls in range(n):
+        gt_px   = int(conf_mat[cls, :].sum())
+        pred_px = int(conf_mat[:, cls].sum())
+        name = '배경' if cls == 0 else f'차선(cls{cls})'
+        print(f'  {name:<12} {iou_sum[cls]:>12.4f} {iou_count[cls]:>10.0f}'
+              f' {gt_px:>14,} {pred_px:>16,}')
 
     # confusion matrix 이미지 저장
     fig, ax = plt.subplots(figsize=(6, 5))
