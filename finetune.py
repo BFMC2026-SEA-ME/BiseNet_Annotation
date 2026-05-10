@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-BiSeNet 파인튜닝 — 적응형 하이퍼파라미터
+BiSeNet 파인튜닝 v2 — 적응형 하이퍼파라미터 + 도메인별 val 로깅
 
 기존 가중치를 초기값으로 사용해 새 데이터로 추가 학습한다.
 
@@ -11,6 +11,7 @@ BiSeNet 파인튜닝 — 적응형 하이퍼파라미터
   - Adaptive dice weight    (CE 비중 → Dice 비중으로 점진 전환)
   - Early stopping
   - Gradient clipping
+  - Per-domain validation 로깅 + weighted best 저장
 
 사용법:
   python3 finetune.py \
@@ -31,11 +32,18 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).parent))
 from model.bisenetv2 import BiSeNetV2
+
+
+# ── 유틸 ──────────────────────────────────────────────────────────────────────
+def _domain_name(path: str) -> str:
+    """디렉토리 경로의 마지막 두 단계를 '_'로 합쳐 도메인 이름 반환."""
+    p = Path(path)
+    return f'{p.parent.name}_{p.name}'
 
 
 # ── 데이터셋 ──────────────────────────────────────────────────────────────────
@@ -43,13 +51,14 @@ class LaneDataset(Dataset):
     def __init__(self, roots, image_size: tuple, augment: bool = False):
         if isinstance(roots, (str, Path)):
             roots = [roots]
+        self.roots    = [Path(r) for r in roots]
         self.size     = image_size
         self.augment  = augment
         self.strength = 0.5  # progressive augmentation (0.0 ~ 1.5)
 
-        self.samples = []
-        for root in roots:
-            root     = Path(root)
+        self.samples    = []
+        self.domain_ids = []   # 각 샘플이 속한 도메인 인덱스 (roots 순서)
+        for domain_idx, root in enumerate(self.roots):
             img_dir  = root / 'images'
             mask_dir = root / 'masks'
             for mask_path in sorted(mask_dir.glob('*.png')):
@@ -58,9 +67,10 @@ class LaneDataset(Dataset):
                     img_path = img_dir / f'{mask_path.stem}.png'
                 if img_path.exists():
                     self.samples.append((img_path, mask_path))
+                    self.domain_ids.append(domain_idx)
 
         label = 'train' if augment else 'val'
-        print(f'  {label}: {len(self.samples)}개  (디렉토리 {len(roots)}개)')
+        print(f'  {label}: {len(self.samples)}개  (디렉토리 {len(self.roots)}개)')
 
     def __len__(self):
         return len(self.samples)
@@ -210,9 +220,27 @@ def evaluate(model, val_loader, device, n_classes):
     return (iou_sum / (iou_count + 1e-8)).numpy()
 
 
+# ── best score 계산 ───────────────────────────────────────────────────────────
+def compute_best_score(domain_mious: dict, mode: str, bfmc_keywords: list) -> float:
+    """best 모델 저장 기준 점수 계산 (mode: avg / weighted / bfmc_only)."""
+    if not domain_mious:
+        return 0.0
+    bfmc_vals  = [v for k, v in domain_mious.items() if any(kw in k for kw in bfmc_keywords)]
+    other_vals = [v for k, v in domain_mious.items() if not any(kw in k for kw in bfmc_keywords)]
+    if mode == 'avg':
+        return float(np.mean(list(domain_mious.values())))
+    elif mode == 'weighted':
+        bfmc_avg  = float(np.mean(bfmc_vals))  if bfmc_vals  else 0.0
+        other_avg = float(np.mean(other_vals)) if other_vals else 0.0
+        return bfmc_avg * 0.6 + other_avg * 0.4
+    elif mode == 'bfmc_only':
+        return float(np.mean(bfmc_vals)) if bfmc_vals else 0.0
+    return float(np.mean(list(domain_mious.values())))
+
+
 # ── Adaptive class weights ────────────────────────────────────────────────────
 def adapt_weights(current_weights: np.ndarray, per_class_iou: np.ndarray,
-                  alpha: float = 0.3, min_w: float = 0.5, max_w: float = 20.0) -> np.ndarray:
+                  alpha: float = 0.3, min_w: float = 0.5, max_w: float = 10.0) -> np.ndarray:
     """
     IoU가 낮은 클래스에 더 높은 가중치 부여.
     class 0(배경)은 항상 1.0으로 고정.
@@ -225,6 +253,39 @@ def adapt_weights(current_weights: np.ndarray, per_class_iou: np.ndarray,
     new_w   = (1 - alpha) * current_weights + alpha * target
     new_w[0] = 1.0
     return new_w
+
+
+# ── WeightedRandomSampler ────────────────────────────────────────────────────
+def make_domain_sampler(dataset: LaneDataset, bfmc_keywords: list,
+                        bfmc_weight: float = 0.6) -> WeightedRandomSampler:
+    """
+    BFMC 도메인 샘플에 높은 가중치를 부여하는 WeightedRandomSampler 생성.
+    전체 epoch당 샘플 수는 len(dataset)으로 고정 (replacement=True).
+    """
+    domain_names = [_domain_name(str(r)) for r in dataset.roots]
+    is_bfmc      = [any(kw in name for kw in bfmc_keywords) for name in domain_names]
+
+    n_bfmc  = sum(is_bfmc)
+    n_other = len(is_bfmc) - n_bfmc
+
+    # 도메인 단위 확률 → 샘플 단위 가중치로 변환
+    domain_w = []
+    for flag in is_bfmc:
+        if flag:
+            domain_w.append(bfmc_weight / n_bfmc       if n_bfmc  > 0 else 0.0)
+        else:
+            domain_w.append((1.0 - bfmc_weight) / n_other if n_other > 0 else 0.0)
+
+    sample_weights = torch.tensor(
+        [domain_w[did] for did in dataset.domain_ids], dtype=torch.float
+    )
+
+    bfmc_str  = ', '.join(n for n, f in zip(domain_names, is_bfmc) if     f)
+    other_str = ', '.join(n for n, f in zip(domain_names, is_bfmc) if not f)
+    print(f'  [sampler] BFMC({bfmc_weight*100:.0f}%): {bfmc_str or "없음"}')
+    print(f'  [sampler] 기타({(1-bfmc_weight)*100:.0f}%): {other_str or "없음"}')
+
+    return WeightedRandomSampler(sample_weights, len(dataset), replacement=True)
 
 
 # ── 학습 ─────────────────────────────────────────────────────────────────────
@@ -250,14 +311,27 @@ def train(args):
     # ── 데이터 ──
     h, w     = args.image_size
     train_ds = LaneDataset(args.train_dir, (h, w), augment=True)
-    val_ds   = LaneDataset(args.val_dir,   (h, w), augment=False) if args.val_dir else None
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size,
-                              shuffle=True,  num_workers=4, pin_memory=True, drop_last=True)
-    val_loader   = DataLoader(val_ds,   batch_size=args.batch_size,
-                              shuffle=False, num_workers=4, pin_memory=True) if val_ds else None
+    if args.use_domain_sampler:
+        sampler      = make_domain_sampler(train_ds, args.bfmc_val_keywords, args.bfmc_train_weight)
+        train_loader = DataLoader(train_ds, batch_size=args.batch_size,
+                                  sampler=sampler, num_workers=4, pin_memory=True, drop_last=True)
+    else:
+        train_loader = DataLoader(train_ds, batch_size=args.batch_size,
+                                  shuffle=True,  num_workers=4, pin_memory=True, drop_last=True)
 
-    # ── 옵티마이저: BN/bias는 wd=0, head/aux는 lr*10 ──
+    # 도메인별 val DataLoader
+    val_loaders = {}   # {domain_name: DataLoader}
+    if args.val_dir:
+        for d in args.val_dir:
+            d_name = _domain_name(d)
+            ds     = LaneDataset([d], (h, w), augment=False)
+            val_loaders[d_name] = DataLoader(
+                ds, batch_size=args.batch_size,
+                shuffle=False, num_workers=4, pin_memory=True,
+            )
+
+    # ── 옵티마이저: BN/bias는 wd=0, head/aux는 lr*head_lr_mult ──
     wd_params, nowd_params, lr_mul_wd_params, lr_mul_nowd_params = [], [], [], []
     for name, param in model.named_parameters():
         if not param.requires_grad:
@@ -270,10 +344,10 @@ def train(args):
         else:                         nowd_params.append(param)
 
     optimizer = optim.AdamW([
-        {'params': wd_params,          'lr': args.lr,      'weight_decay': args.weight_decay},
-        {'params': nowd_params,         'lr': args.lr,      'weight_decay': 0},
-        {'params': lr_mul_wd_params,    'lr': args.lr * 10, 'weight_decay': args.weight_decay},
-        {'params': lr_mul_nowd_params,  'lr': args.lr * 10, 'weight_decay': 0},
+        {'params': wd_params,          'lr': args.lr,                      'weight_decay': args.weight_decay},
+        {'params': nowd_params,         'lr': args.lr,                      'weight_decay': 0},
+        {'params': lr_mul_wd_params,    'lr': args.lr * args.head_lr_mult,  'weight_decay': args.weight_decay},
+        {'params': lr_mul_nowd_params,  'lr': args.lr * args.head_lr_mult,  'weight_decay': 0},
     ])
 
     # ── LR 스케줄러: warmup → cosine ──
@@ -300,10 +374,11 @@ def train(args):
     ckpt_dir = out_dir / 'checkpoints'
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    best_miou        = 0.0
-    best_path        = ckpt_dir / 'best.pth'
-    start_epoch      = 0
-    no_improve_count = 0
+    best_score        = 0.0
+    best_domain_mious = {}
+    best_path         = ckpt_dir / 'best.pth'
+    start_epoch       = 0
+    no_improve_count  = 0
 
     # ── 재개 ──
     if args.resume:
@@ -311,14 +386,18 @@ def train(args):
         model.load_state_dict(ckpt_r['model_state_dict'])
         optimizer.load_state_dict(ckpt_r['optimizer_state_dict'])
         scheduler.load_state_dict(ckpt_r['scheduler_state_dict'])
-        start_epoch      = ckpt_r['epoch'] + 1
-        best_miou        = ckpt_r.get('best_miou', 0.0)
-        class_weights    = ckpt_r.get('class_weights', class_weights)
-        no_improve_count = ckpt_r.get('no_improve_count', 0)
-        print(f'학습 재개: epoch {start_epoch}  best_mIoU={best_miou:.4f}')
+        start_epoch       = ckpt_r['epoch'] + 1
+        best_score        = ckpt_r.get('best_miou', 0.0)
+        class_weights     = ckpt_r.get('class_weights', class_weights)
+        no_improve_count  = ckpt_r.get('no_improve_count', 0)
+        best_domain_mious = ckpt_r.get('per_domain_miou', {})
+        print(f'학습 재개: epoch {start_epoch}  best_score={best_score:.4f}')
 
-    print(f'\n학습 시작 (finetune): {args.epochs} epochs, batch={args.batch_size}, lr={args.lr}')
+    print(f'\n학습 시작 (finetune v2): {args.epochs} epochs, batch={args.batch_size}, lr={args.lr}')
     print(f'  warmup={args.warmup_epochs}ep  early_stop patience={args.early_stop_patience}  grad_clip={args.grad_clip}')
+    print(f'  head_lr_mult={args.head_lr_mult}  best_metric_mode={args.best_metric_mode}  bfmc_keywords={args.bfmc_val_keywords}')
+    sampler_info = f'활성화 (BFMC {args.bfmc_train_weight*100:.0f}%)' if args.use_domain_sampler else '비활성화'
+    print(f'  domain_sampler={sampler_info}')
     print(f'  초기 class weights: {class_weights}')
 
     train_start = time.time()
@@ -378,19 +457,46 @@ def train(args):
         avg_loss = total_loss / len(train_loader)
         scheduler.step()
 
-        # ── Val + Adaptive weights ──
-        miou = 0.0
-        if val_loader:
-            per_class_iou = evaluate(model, val_loader, device, args.n_classes)
-            miou = float(per_class_iou.mean())
+        # ── Val: 도메인별 평가 ──
+        domain_mious   = {}   # {name: float}
+        domain_pc_ious = {}   # {name: np.ndarray}
+        domain_sizes   = {}   # {name: int}
+        avg_miou       = 0.0
+        cur_score      = 0.0
 
+        if val_loaders:
+            for d_name, loader in val_loaders.items():
+                pc_iou = evaluate(model, loader, device, args.n_classes)
+                dm     = float(pc_iou.mean())
+                domain_mious[d_name]   = dm
+                domain_pc_ious[d_name] = pc_iou
+                domain_sizes[d_name]   = len(loader.dataset)
+                cls_str = '  '.join(f'cls{c}={pc_iou[c]:.2f}' for c in range(args.n_classes))
+                print(f'  [val] {d_name:<32s} mIoU={dm:.3f}  {cls_str}')
+
+            # OVERALL 출력
+            avg_miou    = float(np.mean(list(domain_mious.values())))
+            bfmc_names  = [k for k in domain_mious if any(kw in k for kw in args.bfmc_val_keywords)]
+            other_names = [k for k in domain_mious if k not in bfmc_names]
+            bfmc_avg    = float(np.mean([domain_mious[k] for k in bfmc_names]))  if bfmc_names  else 0.0
+            other_avg   = float(np.mean([domain_mious[k] for k in other_names])) if other_names else 0.0
+            weighted    = bfmc_avg * 0.6 + other_avg * 0.4
+            print(f'  [val] {"OVERALL":<32s} mIoU={avg_miou:.3f}  (avg)  weighted={weighted:.3f} (BFMC 60%)')
+
+            # Adaptive class weights: 샘플 수 가중 평균 per_class_iou 사용
             if (epoch + 1) % args.weight_update_interval == 0:
-                class_weights = adapt_weights(class_weights, per_class_iou,
+                total_size  = sum(domain_sizes.values())
+                avg_pc_iou  = sum(
+                    domain_pc_ious[n] * domain_sizes[n] for n in domain_pc_ious
+                ) / (total_size + 1e-8)
+                class_weights = adapt_weights(class_weights, avg_pc_iou,
                                               alpha=args.weight_adapt_alpha)
-                iou_str = '  '.join(f'cls{c}={per_class_iou[c]:.3f}' for c in range(args.n_classes))
+                iou_str = '  '.join(f'cls{c}={avg_pc_iou[c]:.3f}' for c in range(args.n_classes))
                 w_str   = '  '.join(f'w{c}={class_weights[c]:.2f}' for c in range(args.n_classes))
                 print(f'  [weights 업데이트]  {iou_str}')
                 print(f'                      {w_str}')
+
+            cur_score = compute_best_score(domain_mious, args.best_metric_mode, args.bfmc_val_keywords)
 
         # ── 시간 ──
         epoch_elapsed = time.time() - epoch_start
@@ -402,24 +508,26 @@ def train(args):
             h2, m, s2 = int(sec//3600), int((sec%3600)//60), int(sec%60)
             return f'{h2:02d}:{m:02d}:{s2:02d}' if h2 > 0 else f'{m:02d}:{s2:02d}'
 
-        print(f'  loss={avg_loss:.4f}  val_mIoU={miou:.4f}'
+        print(f'  loss={avg_loss:.4f}  val_mIoU(avg)={avg_miou:.4f}  best_score={cur_score:.4f}'
               f'  | 에폭:{fmt(epoch_elapsed)}  경과:{fmt(total_elapsed)}  남은:{fmt(eta_sec)}')
 
         # ── Best 저장 ──
-        if miou > best_miou:
-            best_miou        = miou
-            no_improve_count = 0
+        if cur_score > best_score:
+            best_score        = cur_score
+            best_domain_mious = dict(domain_mious)
+            no_improve_count  = 0
             torch.save({
                 'epoch':                epoch,
                 'model_state_dict':     model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': scheduler.state_dict(),
-                'best_miou':            best_miou,
+                'best_miou':            best_score,
                 'class_weights':        class_weights,
                 'no_improve_count':     no_improve_count,
+                'per_domain_miou':      best_domain_mious,
                 'args':                 vars(args),
             }, best_path)
-            print(f'  ✓ best 저장: mIoU={best_miou:.4f}')
+            print(f'  ✓ best 저장: score={best_score:.4f}  (mode={args.best_metric_mode})')
         else:
             no_improve_count += 1
 
@@ -434,14 +542,19 @@ def train(args):
                 'model_state_dict':     model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': scheduler.state_dict(),
-                'best_miou':            best_miou,
+                'best_miou':            best_score,
                 'class_weights':        class_weights,
                 'no_improve_count':     no_improve_count,
+                'per_domain_miou':      domain_mious,
             }, ckpt_dir / f'epoch_{epoch+1:03d}.pth')
 
     total_time = fmt(time.time() - train_start)
     print(f'\n학습 완료!  총 소요 시간: {total_time}')
-    print(f'  best 모델: {best_path}  (mIoU={best_miou:.4f})')
+    print(f'  best 모델: {best_path}  (score={best_score:.4f}  mode={args.best_metric_mode})')
+    if best_domain_mious:
+        print('  [best epoch 도메인별 mIoU]')
+        for d_name, dm in best_domain_mious.items():
+            print(f'    {d_name:<32s} {dm:.4f}')
 
     # ── ONNX 변환 ──
     print('\nONNX 변환 중...')
@@ -476,9 +589,9 @@ def main():
     parser.add_argument('--epochs',                  type=int,   default=100)
     parser.add_argument('--batch_size',              type=int,   default=8)
     parser.add_argument('--lr',                      type=float, default=1e-3,
-                        help='파인튜닝 LR (scratch보다 낮게, head는 lr*10 적용)')
+                        help='파인튜닝 LR (scratch보다 낮게, head는 lr*head_lr_mult 적용)')
     parser.add_argument('--weight_decay',            type=float, default=5e-4)
-    parser.add_argument('--class_weights',           type=float, nargs='+', default=[1.0, 12.0, 12.0])
+    parser.add_argument('--class_weights',           type=float, nargs='+', default=[1.0, 6.0, 6.0])
     parser.add_argument('--image_size',              type=int,   nargs=2,   default=[512, 1024])
     parser.add_argument('--save_interval',           type=int,   default=10)
     parser.add_argument('--resume',                  default=None,
@@ -494,6 +607,18 @@ def main():
                         help='early stopping patience (0=비활성화)')
     parser.add_argument('--grad_clip',               type=float, default=1.0,
                         help='gradient clipping max norm (0=비활성화)')
+    parser.add_argument('--head_lr_mult',            type=float, default=4.0,
+                        help='head/aux 레이어 LR 배수 (backbone 대비, 구버전=10)')
+    # ── 도메인별 val ──
+    parser.add_argument('--use_domain_sampler',      action='store_true', default=False,
+                        help='BFMC 도메인 oversample (WeightedRandomSampler, shuffle 대체)')
+    parser.add_argument('--bfmc_train_weight',       type=float, default=0.6,
+                        help='BFMC 도메인 샘플 비율 (use_domain_sampler 활성화 시, 기본 0.6)')
+    parser.add_argument('--best_metric_mode',        default='weighted',
+                        choices=['avg', 'weighted', 'bfmc_only'],
+                        help='best 저장 기준: avg=전체평균 / weighted=BFMC60%+기타40% / bfmc_only=BFMC평균')
+    parser.add_argument('--bfmc_val_keywords',       nargs='+', default=['bfmc'],
+                        help='BFMC 도메인 판별 키워드 (도메인 이름에 포함되면 BFMC로 분류)')
     args = parser.parse_args()
     train(args)
 

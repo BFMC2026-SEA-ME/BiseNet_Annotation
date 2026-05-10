@@ -10,9 +10,9 @@ WORKSPACE="$ROOT/workspaces/all_data_v2_ft"
 # ── 파라미터 ──────────────────────────────────────────────
 EPOCHS=120
 BATCH=8
-LR=3e-4                 # 5e-4 → 3e-4: 데이터 증가 + forgetting 완화
+LR=1e-4                 # 3e-4 → 1e-4: head_lr_mult 4x와 맞춰 안정적 파인튜닝
 N_CLASSES=3
-CLASS_WEIGHTS="1.0 12.0 12.0"
+CLASS_WEIGHTS="1.0 6.0 6.0"
 IMAGE_SIZE="512 1024"
 SAVE_INTERVAL=10
 WARMUP_EPOCHS=8         # 5 → 8: 안정적인 warm-up
@@ -57,7 +57,7 @@ echo "======================================================"
 
 # ── Step 1: 새 랩실 마스크 생성 + train/val 분할 ─────────
 echo ""
-echo "[1/5] 새 랩실 annotations → masks + train/val 분할..."
+echo "[1/6] 새 랩실 annotations → masks + train/val 분할..."
 python3 - <<PYEOF
 import cv2, json, shutil, numpy as np, random
 from pathlib import Path
@@ -118,7 +118,7 @@ PYEOF
 
 # ── Step 2: BFMC v1 마스크 재생성 ─────────────────────────
 echo ""
-echo "[2/5] BFMC v1 annotations → masks 재생성..."
+echo "[2/6] BFMC v1 annotations → masks 재생성..."
 python3 - <<PYEOF
 import cv2, json, numpy as np
 from pathlib import Path
@@ -157,7 +157,7 @@ PYEOF
 # finetune.py는 split/images/*.jpg 구조를 기대하지만
 # dataset_bfmc_v2는 이미지가 split/ 바로 아래에 있음
 echo ""
-echo "[3/5] BFMC v2 images/ symlink 구성..."
+echo "[3/6] BFMC v2 images/ symlink 구성..."
 python3 - <<PYEOF
 import os
 from pathlib import Path
@@ -206,9 +206,18 @@ echo "  train: ${OL_TR}(이전랩) + ${NL_TR}(새랩) + ${BF_TR}(BFMC v1) + ${B2
 echo "  val  : ${OL_VL}(이전랩) + ${NL_VL}(새랩) + ${BF_VL}(BFMC v1) + ${B2_VL}(BFMC v2) = $((OL_VL+NL_VL+BF_VL+B2_VL))장"
 echo "──────────────────────────────────────────────────────"
 
-# ── Step 4: 파인튜닝 ──────────────────────────────────────
+# ── Step 4: 마스크 일관성 진단 ────────────────────────────
 echo ""
-echo "[4/5] 파인튜닝 시작..."
+echo "[4/6] 도메인 간 마스크 픽셀 비율 진단..."
+python3 "$WORKSPACE/check_mask_consistency.py" \
+    --mask_dirs "$OLD_LAB_TRAIN/masks" "$NEWLAB_TRAIN/masks" \
+                "$BFMC_TRAIN/masks"   "$BFMC_V2_TRAIN/masks" \
+    --names     "lab_train" "newlab_train" "bfmc_v1_train" "bfmc_v2_train" \
+    --n_sample  50
+
+# ── Step 5: 파인튜닝 ──────────────────────────────────────
+echo ""
+echo "[5/6] 파인튜닝 시작..."
 python3 "$ROOT/finetune.py" \
     --base_model          "$BASE_MODEL"                                          \
     --train_dir           "$OLD_LAB_TRAIN" "$NEWLAB_TRAIN" "$BFMC_TRAIN" "$BFMC_V2_TRAIN" \
@@ -222,11 +231,16 @@ python3 "$ROOT/finetune.py" \
     --image_size          $IMAGE_SIZE                                             \
     --save_interval       $SAVE_INTERVAL                                          \
     --warmup_epochs       $WARMUP_EPOCHS                                          \
-    --early_stop_patience $EARLY_STOP
+    --early_stop_patience $EARLY_STOP                                             \
+    --head_lr_mult        4.0                                                     \
+    --best_metric_mode    weighted                                                 \
+    --bfmc_val_keywords   bfmc                                                    \
+    --use_domain_sampler                                                          \
+    --bfmc_train_weight   0.6
 
-# ── Step 5: 진단 ──────────────────────────────────────────
+# ── Step 6: 진단 ──────────────────────────────────────────
 echo ""
-echo "[5/5] 진단 중..."
+echo "[6/6] 진단 중..."
 python3 "$ROOT/diagnose.py" \
     --checkpoint    "$OUTPUT/checkpoints/best.pth" \
     --data_dir      "$OLD_LAB_VAL"                 \
