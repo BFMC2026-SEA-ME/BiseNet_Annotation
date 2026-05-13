@@ -133,39 +133,19 @@ for ann_path in ann_files:
 print(f"  새 랩실  train: {stats['train']}장  val: {stats['val']}장  skip: {stats['skip']}장")
 PYEOF
 
-# ── Step 2: BFMC v1 마스크 재생성 ─────────────────────────
+# ── Step 2: BFMC v1 마스크 확인 (재생성 안 함) ────────────
+# annotations_bfmc/ 폴리곤이 전체 차선 사다리꼴 영역이라 fillPoly 시 GT가
+# 다른 도메인(centerline+half_width=8 → ~4%)보다 6.7%로 커지는 불균형 발생.
+# output_bfmc/는 annotate_lanes_web_bfmc.py로 이미 일관성 있게 생성돼 있으므로
+# 그대로 사용한다.
 echo ""
-echo "[2/6] BFMC v1 annotations → masks 재생성..."
+echo "[2/6] BFMC v1 마스크 확인 (기존 output_bfmc 사용)..."
 python3 - <<PYEOF
-import cv2, json, numpy as np
 from pathlib import Path
-
-# BFMC v1 annotations은 이미 closed polygon (first == last)이므로 fillPoly로 채운다.
 for split_dir in ["$BFMC_TRAIN", "$BFMC_VAL"]:
-    ann_dir  = Path(split_dir) / "annotations"
     mask_dir = Path(split_dir) / "masks"
-    img_dir  = Path(split_dir) / "images"
-    mask_dir.mkdir(parents=True, exist_ok=True)
-
-    updated = 0
-    for ann_path in sorted(ann_dir.glob("*.json")):
-        img_path = img_dir / (ann_path.stem + ".jpg")
-        if not img_path.exists():
-            continue
-        img = cv2.imread(str(img_path))
-        h, w = img.shape[:2]
-        with open(ann_path) as f:
-            ann = json.load(f)
-        mask = np.zeros((h, w), dtype=np.uint8)
-        for item in ann.get("annotations", []):
-            cls = item.get("class", 1)
-            pts = item.get("points", [])
-            if len(pts) < 3:
-                continue
-            cv2.fillPoly(mask, [np.array(pts, dtype=np.int32)], color=int(cls))
-        cv2.imwrite(str(mask_dir / (ann_path.stem + ".png")), mask)
-        updated += 1
-    print(f"  {Path(split_dir).name}: {updated}개 마스크 생성")
+    n = len(list(mask_dir.glob("*.png"))) if mask_dir.exists() else 0
+    print(f"  {Path(split_dir).name}: 마스크 {n}개 확인")
 PYEOF
 
 # ── Step 3: BFMC v2 images/ 심볼릭 링크 생성 ─────────────
