@@ -10,7 +10,7 @@ WORKSPACE="$ROOT/workspaces/all_data_v3_ft"
 # ── 파라미터 ──────────────────────────────────────────────
 EPOCHS=120
 BATCH=8
-LR=1e-4                 # 3e-4 → 1e-4: head_lr_mult 4x와 맞춰 안정적 파인튜닝
+LR=5e-5                 # best_0508 기반 파인튜닝 — head까지 로드되므로 더 낮은 LR
 N_CLASSES=3
 CLASS_WEIGHTS="1.0 6.0 6.0"
 IMAGE_SIZE="512 1024"
@@ -21,7 +21,7 @@ NEWLAB_HALF_WIDTH=8     # centerline 확장 반폭 (px) — 유효 차선 폭 = 
 NEWLAB_VAL_RATIO=0.1
 # ──────────────────────────────────────────────────────────
 
-BASE_MODEL="$ROOT/bisenet-0204.pth"
+BASE_MODEL="$ROOT/best_0508.pth"   # 3-class, mIoU 0.841 — bisenet-0204는 2-class라 head 재초기화됨
 
 # 이전 랩실 (polygon fill 마스크 — output_3class_v2)
 OLD_LAB_TRAIN="$ROOT/output_3class_v2/train"
@@ -247,7 +247,7 @@ python3 "$ROOT/finetune.py" \
     --save_interval       $SAVE_INTERVAL                                          \
     --warmup_epochs       $WARMUP_EPOCHS                                          \
     --early_stop_patience $EARLY_STOP                                             \
-    --head_lr_mult        4.0                                                     \
+    --head_lr_mult        1.0                                                     \
     --best_metric_mode    weighted                                                 \
     --bfmc_val_keywords   bfmc                                                    \
     --use_domain_sampler                                                          \
