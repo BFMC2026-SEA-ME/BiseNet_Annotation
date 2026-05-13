@@ -17,8 +17,7 @@ IMAGE_SIZE="512 1024"
 SAVE_INTERVAL=10
 WARMUP_EPOCHS=8         # 5 → 8: 안정적인 warm-up
 EARLY_STOP=30
-NEWLAB_THICKNESS=10
-BFMC_THICKNESS=12
+NEWLAB_HALF_WIDTH=8     # centerline 확장 반폭 (px) — 유효 차선 폭 = 2×이 값 ≈ 15px
 NEWLAB_VAL_RATIO=0.1
 # ──────────────────────────────────────────────────────────
 
@@ -62,13 +61,32 @@ python3 - <<PYEOF
 import cv2, json, shutil, numpy as np, random
 from pathlib import Path
 
-THICKNESS = $NEWLAB_THICKNESS
-VAL_RATIO = $NEWLAB_VAL_RATIO
-SEED      = 42
+HALF_WIDTH = $NEWLAB_HALF_WIDTH
+VAL_RATIO  = $NEWLAB_VAL_RATIO
+SEED       = 42
 
 src_ann  = Path("$NEWLAB_SRC/annotations")
 src_img  = Path("$NEWLAB_SRC/images")
 out_base = Path("$NEWLAB_PROCESSED")
+
+def fill_centerline(mask, pts, cls, half_width):
+    """centerline points를 양방향으로 half_width만큼 확장해 fillPoly로 채운다."""
+    pts = np.array(pts, dtype=np.float32)
+    n = len(pts)
+    left, right = [], []
+    for i in range(n):
+        if i == 0:
+            d = pts[1] - pts[0]
+        elif i == n - 1:
+            d = pts[-1] - pts[-2]
+        else:
+            d = pts[i + 1] - pts[i - 1]
+        length = np.hypot(d[0], d[1]) + 1e-6
+        nx, ny = -d[1] / length, d[0] / length
+        left.append(pts[i] + np.array([nx, ny]) * half_width)
+        right.append(pts[i] - np.array([nx, ny]) * half_width)
+    polygon = np.array(left + right[::-1], dtype=np.int32)
+    cv2.fillPoly(mask, [polygon], color=int(cls))
 
 random.seed(SEED)
 ann_files = sorted(src_ann.glob("*.json"))
@@ -100,8 +118,7 @@ for ann_path in ann_files:
         pts = item.get("points", [])
         if len(pts) < 2:
             continue
-        cv2.polylines(mask, [np.array(pts, dtype=np.int32)],
-                      isClosed=False, color=int(cls), thickness=THICKNESS)
+        fill_centerline(mask, pts, cls, HALF_WIDTH)
 
     split = "val" if ann_path.stem in val_set else "train"
     img_out  = out_base / split / "images"
@@ -123,8 +140,7 @@ python3 - <<PYEOF
 import cv2, json, numpy as np
 from pathlib import Path
 
-THICKNESS = $BFMC_THICKNESS
-
+# BFMC v1 annotations은 이미 closed polygon (first == last)이므로 fillPoly로 채운다.
 for split_dir in ["$BFMC_TRAIN", "$BFMC_VAL"]:
     ann_dir  = Path(split_dir) / "annotations"
     mask_dir = Path(split_dir) / "masks"
@@ -144,10 +160,9 @@ for split_dir in ["$BFMC_TRAIN", "$BFMC_VAL"]:
         for item in ann.get("annotations", []):
             cls = item.get("class", 1)
             pts = item.get("points", [])
-            if len(pts) < 2:
+            if len(pts) < 3:
                 continue
-            cv2.polylines(mask, [np.array(pts, dtype=np.int32)],
-                          isClosed=False, color=int(cls), thickness=THICKNESS)
+            cv2.fillPoly(mask, [np.array(pts, dtype=np.int32)], color=int(cls))
         cv2.imwrite(str(mask_dir / (ann_path.stem + ".png")), mask)
         updated += 1
     print(f"  {Path(split_dir).name}: {updated}개 마스크 생성")

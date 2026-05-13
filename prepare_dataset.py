@@ -31,16 +31,36 @@ import numpy as np
 from tqdm import tqdm
 
 
-LANE_THICKNESS = 12
+LANE_HALF_WIDTH = 8   # centerline 확장 반폭 (px), 유효 차선 폭 = 2×이 값 ≈ 15px
 
 # BFMC 카테고리 매핑: line(4)→1, intersection(2)→2, 나머지→무시
 BFMC_CAT_MAP = {4: 1, 2: 2}
 
 
+def _fill_centerline(mask: np.ndarray, pts, cls: int, half_width: int) -> None:
+    """centerline points를 양방향으로 half_width만큼 확장해 fillPoly로 채운다."""
+    pts = np.array(pts, dtype=np.float32)
+    n = len(pts)
+    left, right = [], []
+    for i in range(n):
+        if i == 0:
+            d = pts[1] - pts[0]
+        elif i == n - 1:
+            d = pts[-1] - pts[-2]
+        else:
+            d = pts[i + 1] - pts[i - 1]
+        length = np.hypot(d[0], d[1]) + 1e-6
+        nx, ny = -d[1] / length, d[0] / length
+        left.append(pts[i] + np.array([nx, ny]) * half_width)
+        right.append(pts[i] - np.array([nx, ny]) * half_width)
+    polygon = np.array(left + right[::-1], dtype=np.int32)
+    cv2.fillPoly(mask, [polygon], color=cls)
+
+
 # ── 우리 어노테이션 → 마스크 ──────────────────────────────────────────────────
 def process_our_data(images_dir: Path, ann_dir: Path,
                      out_train: Path, out_val: Path,
-                     val_ratio: float, binary: bool, thickness: int):
+                     val_ratio: float, binary: bool, half_width: int):
     samples = []
     for ann_path in sorted(ann_dir.glob('*.json')):
         img_path = images_dir / f'{ann_path.stem}.jpg'
@@ -81,8 +101,7 @@ def process_our_data(images_dir: Path, ann_dir: Path,
                 pts = item.get('points', [])
                 if len(pts) < 2:
                     continue
-                cv2.polylines(mask, [np.array(pts, dtype=np.int32)],
-                              isClosed=False, color=cls, thickness=thickness)
+                _fill_centerline(mask, pts, cls, half_width)
 
             stem = img_path.stem
             cv2.imwrite(str(out / 'images' / f'{stem}.jpg'), img)
@@ -144,12 +163,7 @@ def process_bfmc_data(bfmc_root: Path, out_train: Path, out_val: Path, binary: b
                         if len(seg) < 6:
                             continue
                         pts = np.array(seg, dtype=np.float32).reshape(-1, 2).astype(np.int32)
-                        if cls == 2:
-                            # 정지선(교차로)은 lab과 동일하게 polyline으로 처리
-                            cv2.polylines(mask, [pts], isClosed=True,
-                                          color=cls, thickness=LANE_THICKNESS)
-                        else:
-                            cv2.fillPoly(mask, [pts], color=cls)
+                        cv2.fillPoly(mask, [pts], color=cls)
 
             shutil.copy(src_img, out / 'images' / f'{stem}.jpg')
             cv2.imwrite(str(out / 'masks' / f'{stem}.png'), mask)
@@ -172,7 +186,7 @@ def main():
     parser.add_argument('--output',    default='./dataset',     help='출력 루트 디렉토리')
     parser.add_argument('--binary',    action='store_true',     help='2-class (정지선→차선 통합)')
     parser.add_argument('--val_ratio', type=float, default=0.15)
-    parser.add_argument('--thickness', type=int,   default=LANE_THICKNESS)
+    parser.add_argument('--half_width', type=int,   default=LANE_HALF_WIDTH)
     args = parser.parse_args()
 
     out_train = Path(args.output) / 'train'
@@ -186,7 +200,7 @@ def main():
     our_train, our_val = process_our_data(
         Path(args.images), Path(args.ann),
         out_train, out_val,
-        args.val_ratio, args.binary, args.thickness,
+        args.val_ratio, args.binary, args.half_width,
     )
     print(f'  완료: train {our_train}장  val {our_val}장')
 
